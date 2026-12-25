@@ -160,7 +160,7 @@ fn escapes_are_read() {
         ("a\\", "i:a\u{FFFD}"),
         ("\\", "i:\u{FFFD}"),
         ("#\\31 @\\6d", "#id:1 @m"),
-        ("@\\6d #\\\n", "@m _ d:# d:\\ _"),
+        ("@\\6d #\\\n", "@m d:# d:\\ _"),
         ("\\75 rl(a) u\\52L( 'a')", "u:a _ f:uRL(_ s:a)"),
         ("\\é1", "i:é1"),
     ]);
@@ -300,6 +300,8 @@ fn a_sheet_has_rules() {
         ("a:hover{}", "rule<i:a : i:hover>{}"),
         ("--a:b{}c{}", "?RuleLikeCustomProperty rule<i:c>{}"),
         ("--a :b{} --a{}", "?RuleLikeCustomProperty rule<i:--a>{}"),
+        ("--a b{}", "rule<i:--a _ i:b>{}"),
+        (";a{}", "rule<; i:a>{}"),
         ("{}", "rule<>{}"),
         ("@a", "@a<>"),
         ("a(;){}", "rule<f:a(;)>{}"),
@@ -573,6 +575,7 @@ fn places_have_lines_and_columns() {
     for &(at, place) in &places {
         assert!(lines.position(at) == place);
     }
+    assert!(Lines::new("a\u{c}b").position(2) == (2, 1));
     // Beyond the marks, which are 1,024 bytes apart.
     let mut long = "é".repeat(3000);
     long.push('\n');
@@ -677,6 +680,10 @@ fn parts_are_put_together() {
     writer.push_string("a\"b");
     writer.push_text("}").ok().unwrap();
     assert!(writer.finish() == ".\\31 \\ a {content:\"a\\\"b\"}");
+    let mut writer = Writer::new();
+    writer.push_text("<").ok().unwrap();
+    writer.push_text("!--a").ok().unwrap();
+    assert!(writer.finish() == "</**/!--a");
     // A function is its opening token, or all of it.
     let css = read("f(a b) c");
     let function = css.tokens().next().unwrap();
@@ -758,7 +765,7 @@ fn ranges_of_characters_are_read() {
     check_ranges("U+1/**/-2", &[(1, 2)]);
     for text in [
         "", "U+", "U+g", "U +1", "U+ 1", "U+1 2", "U+1-", "U+2-1", "U+110000", "U+0-110000", "U+1234567", "U+??????", "U+1?2", "U+1?-2", "U+1,", "U+1/**/2", "V+1", "U+1-2?",
-        "U+1-1234567",
+        "U+1-1234567", "U+0012345", "U+0-0000001", "U+1?-50",
     ] {
         assert!(unicode_ranges(text).is_none());
     }

@@ -8,3 +8,6 @@
 | `wpt/` | https://github.com/web-platform-tests/wpt at `6b199f22bf686136202e5c769181b37d5eff4fea`, three pages of `css/css-syntax`. The program reads the calls of their test functions | 3-Clause BSD, in `LICENSE.md` |
 
 `SHA256SUMS` pins each file. `MOVED` in `src/main.rt` has the cases for which the standard has changed since they were written, each with its reason. None of this folder is part of the can.
+
+The program does more when it is run by hand: `results FILE` writes what snip makes of each `[kind, text]` in a list in JSON, to compare it with another reader, `written FILE` writes the tokens of each text and reads them again, and
+`file FILE` tells the time and memory for one sheet.

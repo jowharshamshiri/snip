@@ -326,7 +326,8 @@ These cost what they look at, each time:
   | `urange-parsing`, `anb-parsing`, `serialize-consecutive-tokens` | 94, 67 and 65 | |
 
   The cases were written for the draft of 2021, which kept white space at the ends of a declaration's value: that is not compared. Their files for colors are not used. The other pages of web-platform-tests on CSS syntax need a browser.
-- That what is written is read as the same tokens: for all pairs of 47 pieces that have every kind of token among them.
+- That what is written is read as the same tokens: for all pairs of 47 pieces that have every kind of token among them, and for random texts with tokens left out, so that others come to stand
+  side by side.
 - That time grows as said above.
 
 `tools/mutants.sh` breaks snip in 120 places, one at a time, and a test fails for each.

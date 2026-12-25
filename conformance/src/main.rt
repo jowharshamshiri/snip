@@ -474,6 +474,49 @@ fn run_times(only: &[&str]) -> bool {
     is_right
 }
 
+/// The kinds and values of the tokens of `css` but white space, and without the tokens whose place is a multiple of `step`.
+fn kept(css: &Css, step: usize) -> Vec<Token<'_>> {
+    css.tokens().enumerate().filter(|(index, _)| index % step != step - 1).map(|(_, token)| token).collect()
+}
+
+/// Whether the tokens of each text in a list are the same once they are written and read again, also when every second, third, fourth or
+/// fifth is left out, which puts tokens beside each other that never were.
+fn run_written(name: &str) -> bool {
+    let source = std::fs::read_to_string(name).expect(name);
+    let mut wrong = 0;
+    let mut count = 0;
+    let named = |tokens: &[Token<'_>]| -> Vec<(Kind, String)> {
+        tokens.iter().filter(|token| token.kind() != Kind::Whitespace).map(|token| (token.kind(), token.value().into_owned())).collect()
+    };
+    for case in json::parse(&source).list() {
+        let text = case.list()[1].as_text().expect("a text");
+        let css = Css::new(text).expect("a short text");
+        for step in 2..7 {
+            let tokens = if step == 6 { kept(&css, usize::MAX) } else { kept(&css, step) };
+            // The function `url(` without a string cannot be written.
+            if tokens.iter().any(|token| token.kind() == Kind::Function && token.value().eq_ignore_ascii_case("url")) {
+                continue;
+            }
+            let mut writer = Writer::new();
+            for &token in &tokens {
+                writer.push(token);
+            }
+            let written = writer.finish();
+            count += 1;
+            let again = Css::new(&written).expect("a short text");
+            let read: Vec<Token> = again.tokens().collect();
+            if named(&tokens) != named(&read) {
+                wrong += 1;
+                if wrong < 10 {
+                    println!("{text:?} without each token {step} is written as {written:?}");
+                }
+            }
+        }
+    }
+    println!("{wrong} wrong of {count}");
+    wrong == 0
+}
+
 /// The most memory that the program had since `forget_peak`, in bytes.
 fn peak() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").expect("status");
@@ -504,6 +547,7 @@ fn main() -> ExitCode {
             print!("{}", hard(name, 1_000_000));
             true
         }
+        ["written", name] => run_written(name),
         ["file", name] => {
             run_file(name);
             true
@@ -519,7 +563,7 @@ fn main() -> ExitCode {
             true
         }
         _ => {
-            eprintln!("usage: conformance cases | times [NAME...] | hard NAME | file FILE | results FILE");
+            eprintln!("usage: conformance cases | times [NAME...] | hard NAME | file FILE | results FILE | written FILE");
             false
         }
     };

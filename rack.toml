@@ -1,7 +1,7 @@
 schema = 1
 name = "snip"
 kind = "lib"
-version = "0.0.0"
+version = "0.1.72"
 toolchain = "0.3.58"
 description = "CSS syntax: reads style sheets and style attributes into tokens, rules and declarations by CSS Syntax Level 3, and writes them back"
 homepage = "https://github.com/jowharshamshiri/snip"

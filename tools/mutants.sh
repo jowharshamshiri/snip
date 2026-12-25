@@ -136,7 +136,7 @@ mutant closed-blocks what_the_end_left_open_is_closed css.rt '.iter().rev() {
             out.push(match' '.iter() {
             out.push(match'
 mutant closed-quote what_the_end_left_open_is_closed css.rt 'self.piece(end - 1).starts_with("'"'"'")' false
-mutant closed-first what_the_end_left_open_is_closed css.rt 'let first = first_from(self.open.as_slice(), start);' 'let first: usize = 0;'
+mutant closed-first parts_are_put_together css.rt 'let first = first_from(self.open.as_slice(), start);' 'let first: usize = 0;'
 mutant closed-cut what_the_end_left_open_is_closed css.rt 'text.get(..text.len().saturating_sub(1)).unwrap_or("")' text
 mutant problem-comment problems_are_told_in_order problem.rt 'css.count().saturating_add(1)' 'css.count()'
 mutant problem-cut problems_are_told_in_order problem.rt 'if record.flags & CUT != 0 {' 'if false {'
@@ -195,7 +195,7 @@ mutant early-stop a_walk_does_not_read_ahead_again_and_again items.rt '         
 mutant line-crlf places_have_lines_and_columns lines.rt '(before == b'"'"'\r'"'"' && byte != b'"'"'\n'"'"')' 'before == b'"'"'\r'"'"''
 mutant line-ff places_have_lines_and_columns lines.rt 'if before == b'"'"'\n'"'"' || before == 0x0C || (before' 'if before == b'"'"'\n'"'"' || (before'
 mutant column-characters places_have_lines_and_columns lines.rt 'byte < 0x80 || byte >= 0xC0' 'byte < 0x80 || byte >= 0x80'
-mutant column-marks places_have_lines_and_columns lines.rt 'let mark = at / STEP;' 'let mark = at / STEP / 2;'
+mutant column-marks places_have_lines_and_columns lines.rt 'mark.saturating_mul(STEP)..at' 'mark.saturating_mul(STEP).saturating_add(1)..at'
 mutant ident-digit names_and_strings_are_escaped write.rt '(index == 0 ||' '('
 mutant ident-dash-digit names_and_strings_are_escaped write.rt '(index == 1 && name.starts_with("-"))' false
 mutant ident-dash names_and_strings_are_escaped write.rt '!is_name(code) || name == "-"' '!is_name(code)'
@@ -203,7 +203,7 @@ mutant string-quote names_and_strings_are_escaped write.rt 'if c == '"'"'"'"'"' 
 mutant number-space names_and_strings_are_escaped write.rt '    out.push(HEX[(c % 16) as usize]);
     out.push('"'"' '"'"');' '    out.push(HEX[(c % 16) as usize]);'
 mutant join-cdc every_pair_of_tokens_is_written_and_read_again write.rt ' || (after.c == '"'"'>'"'"' && ends_with_dashes)' ''
-mutant join-cdo every_pair_of_tokens_is_written_and_read_again write.rt ''"'"'<'"'"' => after.c == '"'"'!'"'"'' ''"'"'<'"'"' => false'
+mutant join-cdo parts_are_put_together write.rt ''"'"'<'"'"' => after.c == '"'"'!'"'"'' ''"'"'<'"'"' => false'
 mutant join-ident-paren the_table_of_the_standard_is_kept write.rt ' || after.kind == Kind::OpenParen ||' ' ||'
 mutant join-number-percent the_table_of_the_standard_is_kept write.rt 'is_name || is_number || after.c == '"'"'%'"'"'' 'is_name || is_number'
 mutant join-at the_table_of_the_standard_is_kept write.rt ''"'"'@'"'"' => is_name || after.c == '"'"'-'"'"'' ''"'"'@'"'"' => is_name'

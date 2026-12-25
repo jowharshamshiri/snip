@@ -994,3 +994,27 @@ fn comments_take_no_time_again_and_again() {
     let (few, many) = (least(sum(2000).as_str(), false), least(sum(20000).as_str(), false));
     assert!(many <= few.max(200).saturating_mul(40));
 }
+
+/// The time for asking `unicode_ranges` of the value at each of `depth` levels, in microseconds.
+#[partial]
+#[unconfined]
+fn asked_at_each_level(depth: usize) -> u128 {
+    let text = "a:{".repeat(depth);
+    let mut least = u128::MAX;
+    for _ in 0..3 {
+        let start = Instant::now();
+        for level in 0..depth {
+            assert!(unicode_ranges(text.get(level.saturating_mul(3).saturating_add(2)..).unwrap()).is_none());
+        }
+        least = least.min(start.elapsed().as_micros());
+    }
+    least
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn what_is_no_range_is_seen_at_once() {
+    let (few, many) = (asked_at_each_level(500), asked_at_each_level(5000));
+    assert!(many <= few.max(200).saturating_mul(40));
+}

@@ -164,7 +164,8 @@ fn is_beside(byte: Option<&u8>) -> bool {
 }
 
 /// `text` without its comments. One within a range may stand only between two of its tokens: after a `+`, and before a `+`, `-` or `?`. Elsewhere
-/// it parts what is around it, and becomes a `/`, which no range has.
+/// it parts what is around it, and becomes a `/`, which no range has. It ends with the first character that no range has, so that a long text
+/// which is something else costs little.
 fn joined(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::new();
@@ -183,9 +184,17 @@ fn joined(text: &str) -> Vec<u8> {
         has_comment = false;
         let Some(&byte) = next else { break };
         out.push(byte);
+        if !is_in_ranges(byte) {
+            break;
+        }
         at = at.saturating_add(1);
     }
     out
+}
+
+fn is_in_ranges(byte: u8) -> bool {
+    let c = byte as u32;
+    is_space(c) || hex(c).is_some() || matches!(byte, b'u' | b'U' | b'+' | b'-' | b'?' | b',')
 }
 
 /// The ranges of characters of a `unicode-range` descriptor, from its text: `U+26, U+0-7F, U+4??`. The first and the last of each are in it, and

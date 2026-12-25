@@ -307,7 +307,8 @@ These cost what they look at, each time:
 | `Values::tokens` | All tokens at every depth: the same holds |
 | `Items::next` | The prelude or the value that it gives, at most twice, and not what is in its blocks |
 | `Lines::position` | At most two times 1,024 bytes |
-| `push_text`, `unicode_ranges`, `escape_ident`, `escape_string` | Their text |
+| `unicode_ranges` | Its text up to the first character that no range has, so it is cheap for a value that is a block |
+| `push_text`, `escape_ident`, `escape_string` | Their text |
 | `text`, `range`, `block`, `whole`, `prelude` | The same for any text |
 
 ## What is proved
@@ -335,7 +336,7 @@ These cost what they look at, each time:
   stand side by side. **White space beside white space becomes one token,** which the standard allows, and a line's end is added where a broken string or a lone `\` needs one.
 - That time grows as said above.
 
-`tools/mutants.sh` breaks snip in 130 places, one at a time, and a test fails for each.
+`tools/mutants.sh` breaks snip in 131 places, one at a time, and a test fails for each.
 
 Rattle is experimental research software: a proof is checked by that toolchain, under the assumptions that the toolchain's proof report
 states. A program built with proofs off has only the tests.

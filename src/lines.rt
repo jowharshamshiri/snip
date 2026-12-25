@@ -3,7 +3,6 @@
 
 //! Lines and columns.
 
-
 /// How many bytes are between two marks.
 const STEP: usize = 1024;
 

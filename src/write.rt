@@ -69,20 +69,32 @@ struct Edge {
     kind: Kind,
     /// The character of a `Delim`, else U+0000.
     c: char,
+    /// Whether it is the name `--`, which a `>` would make a `-->`.
+    is_dashes: bool,
+}
+
+impl Edge {
+    /// That of a token that is no `Delim`.
+    fn new(kind: Kind, text: &str) -> Edge {
+        Edge { kind, c: '\0', is_dashes: kind == Kind::Ident && text == "--" }
+    }
 }
 
 fn edge(token: Token<'_>) -> Edge {
-    let kind = token.kind();
-    Edge { kind, c: if kind == Kind::Delim { token.text().chars().next().unwrap_or('\0') } else { '\0' } }
+    let mut edge = Edge::new(token.kind(), token.text());
+    if edge.kind == Kind::Delim {
+        edge.c = token.text().chars().next().unwrap_or('\0');
+    }
+    edge
 }
 
 /// Whether `before` and `after` need a comment between them to be read as the two that they are. It is the table of §8 with two pairs more, which
 /// make `<!--` and `-->`.
-fn joins(before: Edge, after: Edge, ends_with_dashes: bool) -> bool {
+fn joins(before: Edge, after: Edge) -> bool {
     let is_name = matches!(after.kind, Kind::Ident | Kind::Function | Kind::Url | Kind::BadUrl | Kind::Cdc);
     let is_number = matches!(after.kind, Kind::Number | Kind::Percentage | Kind::Dimension);
     match before.kind {
-        Kind::Ident => is_name || is_number || after.c == '-' || after.kind == Kind::OpenParen || (after.c == '>' && ends_with_dashes),
+        Kind::Ident => is_name || is_number || after.c == '-' || after.kind == Kind::OpenParen || (after.c == '>' && before.is_dashes),
         Kind::AtKeyword | Kind::Hash | Kind::Dimension => is_name || is_number || after.c == '-',
         Kind::Number => is_name || is_number || after.c == '%',
         Kind::Delim => match before.c {
@@ -121,7 +133,7 @@ pub struct Writer {
 
 impl Writer {
     pub fn new() -> Writer {
-        Writer { out: String::new(), last: Edge { kind: Kind::Whitespace, c: '\0' } }
+        Writer { out: String::new(), last: Edge::new(Kind::Whitespace, "") }
     }
 
     fn add(&mut self, first: Edge, last: Edge, text: &str) {
@@ -132,14 +144,14 @@ impl Writer {
             Some(&byte) => byte as u32,
             None => 0,
         };
+        // A line feed after a carriage return belongs to it, and so to the escape that this may end.
+        let is_swallowed = begins == 0x0A && self.out.as_str().ends_with("\r");
         if self.needs_newline() {
-            // A `\` before anything else, and a broken string before anything else, would go on.
-            if !is_newline(begins) {
-                self.out.push('\n');
+            // Before anything else the string or the `\` would go on.
+            if !is_newline(begins) || is_swallowed {
+                self.end_line();
             }
-        } else if joins(self.last, first, self.out.as_str().ends_with("--") && self.ends_with_bare_dashes()) {
-            self.out.push_str("/**/");
-        } else if is_space(begins) && self.last_is_name() && ends_in_number(self.out.as_str()) {
+        } else if joins(self.last, first) || (self.last_is_name() && (is_swallowed || (is_space(begins) && ends_in_number(self.out.as_str())))) {
             self.out.push_str("/**/");
         }
         self.out.push_str(text);
@@ -155,17 +167,9 @@ impl Writer {
         matches!(self.last.kind, Kind::Ident | Kind::AtKeyword | Kind::Hash | Kind::Dimension)
     }
 
-    /// Whether the last token is the name `--`. One that only ends so, as `a--`, is not in danger, and a comment more does no harm to one that has an
-    /// escape before.
-    fn ends_with_bare_dashes(&self) -> bool {
-        let bytes = self.out.as_str().as_bytes();
-        match bytes.get(..bytes.len().saturating_sub(2)) {
-            Some(before) => match before.last() {
-                Some(&byte) => byte < 0x80 && !is_name(byte as u32),
-                None => true,
-            },
-            None => false,
-        }
+    /// Adds the end of a line, which is not taken for a part of what is before it.
+    fn end_line(&mut self) {
+        self.out.push(if self.out.as_str().ends_with("\r") { '\r' } else { '\n' });
     }
 
     /// Adds one token as it was written. For a block or a function that is the opening one alone: `push_values(token.whole())` adds all of it.
@@ -183,7 +187,7 @@ impl Writer {
         let mut last = edge(css.token(values.end.saturating_sub(1)));
         let text = values.closed_text();
         if text.as_ref().len() > values.text().len() && text.as_ref().ends_with([')', ']', '}']) {
-            last = Edge { kind: Kind::CloseParen, c: '\0' };
+            last = Edge::new(Kind::CloseParen, "");
         }
         self.add(edge(css.token(values.start)), last, text.as_ref());
     }
@@ -203,22 +207,23 @@ impl Writer {
 
     /// Adds an identifier, as `escape_ident` writes it. An empty name adds nothing.
     pub fn push_ident(&mut self, name: &str) {
-        let edge = Edge { kind: Kind::Ident, c: '\0' };
-        self.add(edge, edge, escape_ident(name).as_str());
+        let text = escape_ident(name);
+        let edge = Edge::new(Kind::Ident, text.as_str());
+        self.add(edge, edge, text.as_str());
     }
 
     /// Adds a string, as `escape_string` writes it.
     pub fn push_string(&mut self, text: &str) {
-        let edge = Edge { kind: Kind::String, c: '\0' };
+        let edge = Edge::new(Kind::String, "");
         self.add(edge, edge, escape_string(text).as_str());
     }
 
     /// What was put together.
     pub fn finish(self) -> String {
-        let mut out = self.out;
-        if self.last.kind == Kind::BadString || self.last.c == '\\' {
-            out.push('\n');
+        let mut writer = self;
+        if writer.needs_newline() {
+            writer.end_line();
         }
-        out
+        writer.out
     }
 }

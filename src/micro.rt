@@ -40,7 +40,7 @@ fn whole<'c>(token: Option<Token<'c>>, signed: bool) -> Option<Number<'c>> {
 }
 
 /// `A` and `B` of `An+B`, as `:nth-child()` has it: `2n+1`, `odd`, `-n + 3`, `5`. White space around it is allowed. A number beyond `i32` is the
-/// largest or smallest that it has.
+/// largest or smallest that it has. Comments may stand between any two tokens.
 pub fn nth(values: Values<'_>) -> Option<(i32, i32)> {
     let mut parts = values.trimmed().iter();
     let mut first = parts.next()?;
@@ -52,10 +52,20 @@ pub fn nth(values: Values<'_>) -> Option<(i32, i32)> {
             return None;
         }
     }
-    let mut second = parts.next();
-    let has_space = is_space_token(second);
-    if has_space {
-        second = parts.next();
+    // From here on white space means nothing, and with comments in it there can be many tokens of it. A sign and a number may follow.
+    let mut second: Option<Token<'_>> = None;
+    let mut third: Option<Token<'_>> = None;
+    for token in parts {
+        if token.kind() == Kind::Whitespace {
+            continue;
+        }
+        if second.is_none() {
+            second = Some(token);
+        } else if third.is_none() {
+            third = Some(token);
+        } else {
+            return None;
+        }
     }
     if !has_plus {
         let fixed = if first.is_ident("odd") {
@@ -96,7 +106,7 @@ pub fn nth(values: Values<'_>) -> Option<(i32, i32)> {
     if tail == "-" {
         // `n- 3`.
         let number = whole(second, false)?;
-        return if parts.next().is_none() { Some((a, negated(number.text()))) } else { None };
+        return if third.is_none() { Some((a, negated(number.text()))) } else { None };
     }
     if let Some(digits) = tail.strip_prefix("-") {
         // `n-3`.
@@ -113,29 +123,15 @@ pub fn nth(values: Values<'_>) -> Option<(i32, i32)> {
     let Some(sign) = second else { return Some((a, 0)) };
     if let Some(number) = whole(second, true) {
         // `n +3`.
-        return if parts.next().is_none() { Some((a, clamped(number.text()))) } else { None };
+        return if third.is_none() { Some((a, clamped(number.text()))) } else { None };
     }
     let is_minus = sign.is_delim('-');
     if !is_minus && !sign.is_delim('+') {
         return None;
     }
     // `n + 3`.
-    let mut last = parts.next();
-    if is_space_token(last) {
-        last = parts.next();
-    }
-    let number = whole(last, false)?;
-    if parts.next().is_some() {
-        return None;
-    }
+    let number = whole(third, false)?;
     Some((a, if is_minus { negated(number.text()) } else { clamped(number.text()) }))
-}
-
-fn is_space_token(token: Option<Token<'_>>) -> bool {
-    match token {
-        Some(token) => token.kind() == Kind::Whitespace,
-        None => false,
-    }
 }
 
 /// The number of `digits` below zero.
@@ -145,32 +141,47 @@ fn negated(digits: &str) -> i32 {
     clamped(text.as_str())
 }
 
-/// A text without the comments that `<urange>` may have between its tokens: after a `+`, and before a `+`, `-` or `?`. Another one stays, and so
-/// parts what is around it.
+/// The byte after the comment that begins at `at`, or none if there is no comment.
+fn after_comment(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at) != Some(&b'/') || bytes.get(at.saturating_add(1)) != Some(&b'*') {
+        return None;
+    }
+    let start = at.saturating_add(2);
+    for end in start..bytes.len() {
+        if bytes.get(end) == Some(&b'*') && bytes.get(end.saturating_add(1)) == Some(&b'/') {
+            return Some(end.saturating_add(2));
+        }
+    }
+    Some(bytes.len())
+}
+
+/// Whether a comment beside `byte` parts nothing, `None` being an end of the text.
+fn is_beside(byte: Option<&u8>) -> bool {
+    match byte {
+        Some(&byte) => byte == b',' || byte == b'+' || is_space(byte as u32),
+        None => true,
+    }
+}
+
+/// `text` without its comments. One within a range may stand only between two of its tokens: after a `+`, and before a `+`, `-` or `?`. Elsewhere
+/// it parts what is around it, and becomes a `/`, which no range has.
 fn joined(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::new();
     let mut at: usize = 0;
+    let mut has_comment = false;
     for _ in 0..bytes.len() {
-        let Some(&byte) = bytes.get(at) else { break };
-        if byte == b'/' && bytes.get(at.saturating_add(1)) == Some(&b'*') {
-            let mut end = at.saturating_add(2);
-            for _ in end..bytes.len() {
-                if bytes.get(end) == Some(&b'*') && bytes.get(end.saturating_add(1)) == Some(&b'/') {
-                    break;
-                }
-                end = end.saturating_add(1);
-            }
-            end = end.saturating_add(2);
-            let is_between = match bytes.get(end) {
-                Some(&next) => next == b'+' || next == b'-' || next == b'?' || next == b'/',
-                None => true,
-            };
-            if is_between || out.last() == Some(&b'+') {
-                at = end;
-                continue;
-            }
+        if let Some(after) = after_comment(bytes, at) {
+            has_comment = true;
+            at = after;
+            continue;
         }
+        let next = bytes.get(at);
+        if has_comment && !is_beside(out.last()) && !is_beside(next) && next != Some(&b'-') && next != Some(&b'?') {
+            out.push(b'/');
+        }
+        has_comment = false;
+        let Some(&byte) = next else { break };
         out.push(byte);
         at = at.saturating_add(1);
     }

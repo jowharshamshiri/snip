@@ -205,7 +205,8 @@ impl Css {
         Items::new(self, 0, self.count(), Place::Sheet)
     }
 
-    /// The declarations and rules of a block's contents (§5.4.4), which a `style` attribute has too.
+    /// The declarations and rules of a block's contents (§5.4.4), which a `style` attribute has too. They end before a `}` that nothing opens,
+    /// and nothing tells of what is after it but the `}` among the `problems`.
     pub fn contents(&self) -> Items<'_>
         ensures ends { specs.items_left result < specs.endless }
     {

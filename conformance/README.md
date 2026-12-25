@@ -1,6 +1,6 @@
 # Conformance
 
-`run.sh` runs snip on published cases and fails if one gives another result, then times it on 34 kinds of texts that make work grow. It needs an installed Rattle toolchain 0.3.58.
+`run.sh` runs snip on published cases and fails if one gives another result, then times it on 37 kinds of texts that make work grow. It needs an installed Rattle toolchain 0.3.58.
 
 | Folder | From | Licence |
 |---|---|---|

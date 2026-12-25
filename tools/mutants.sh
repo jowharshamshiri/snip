@@ -202,7 +202,7 @@ mutant ident-dash names_and_strings_are_escaped write.rt '!is_name(code) || name
 mutant string-quote names_and_strings_are_escaped write.rt 'if c == '"'"'"'"'"' || c == '"'"'\\'"'"' {' 'if c == '"'"'\\'"'"' {'
 mutant number-space names_and_strings_are_escaped write.rt '    out.push(HEX[(c % 16) as usize]);
     out.push('"'"' '"'"');' '    out.push(HEX[(c % 16) as usize]);'
-mutant join-cdc every_pair_of_tokens_is_written_and_read_again write.rt ' || (after.c == '"'"'>'"'"' && ends_with_dashes)' ''
+mutant join-cdc every_pair_of_tokens_is_written_and_read_again write.rt ' || (after.c == '"'"'>'"'"' && before.is_dashes)' ''
 mutant join-cdo parts_are_put_together write.rt ''"'"'<'"'"' => after.c == '"'"'!'"'"'' ''"'"'<'"'"' => false'
 mutant join-ident-paren the_table_of_the_standard_is_kept write.rt ' || after.kind == Kind::OpenParen ||' ' ||'
 mutant join-number-percent the_table_of_the_standard_is_kept write.rt 'is_name || is_number || after.c == '"'"'%'"'"'' 'is_name || is_number'
@@ -212,12 +212,10 @@ mutant join-slash the_table_of_the_standard_is_kept write.rt ''"'"'/'"'"' => aft
 mutant join-too-much the_table_of_the_standard_is_kept write.rt 'is_name || is_number || after.c == '"'"'-'"'"',
         Kind::Number' 'true,
         Kind::Number'
-mutant join-escape-space every_pair_of_tokens_is_written_and_read_again write.rt 'self.last_is_name() && ends_in_number(self.out.as_str())' false
-mutant write-broken-line parts_are_put_together write.rt '            if !is_newline(begins) {' '            if false {'
-mutant write-last-line parts_are_put_together write.rt '            out.push('"'"'\n'"'"');
-        }
-        out' '        }
-        out'
+mutant join-escape-space every_pair_of_tokens_is_written_and_read_again write.rt '(is_space(begins) && ends_in_number(self.out.as_str()))' false
+mutant write-broken-line parts_are_put_together write.rt 'if !is_newline(begins) || is_swallowed {' 'if false {'
+mutant write-last-line parts_are_put_together write.rt '            writer.end_line();
+' ''
 mutant write-closed parts_are_put_together write.rt 'let text = values.closed_text();' 'let text = std::borrow::Cow::Borrowed(values.text());'
 mutant nth-odd a_plus_b_is_read micro.rt 'Some((2, 1))' 'Some((2, 0))'
 mutant nth-plus-space a_plus_b_is_read micro.rt '        if first.kind() != Kind::Ident {
@@ -234,10 +232,36 @@ mutant range-six ranges_of_characters_are_read micro.rt 'hexadecimal(bytes, 2, 6
 mutant range-last ranges_of_characters_are_read micro.rt 'high > 0x10FFFF || low > high' 'low > high'
 mutant range-order ranges_of_characters_are_read micro.rt 'high > 0x10FFFF || low > high' 'high > 0x10FFFF'
 mutant range-wild ranges_of_characters_are_read micro.rt 'if !has_wild && bytes.get(at) == Some(&b'"'"'-'"'"')' 'if bytes.get(at) == Some(&b'"'"'-'"'"')'
-mutant range-comments ranges_of_characters_are_read micro.rt 'if is_between || out.last() == Some(&b'"'"'+'"'"') {' 'if true {'
+mutant range-comments ranges_of_characters_are_read micro.rt 'if has_comment && !is_beside(out.last())' 'if false && !is_beside(out.last())'
 mutant charset-utf-16 an_encoding_is_declared micro.rt 'return Some("utf-8");' 'return Some(label);'
 mutant charset-length an_encoding_is_declared micro.rt 'length > 1012' 'length > 1013'
 mutant charset-ascii an_encoding_is_declared micro.rt 'byte == b'"'"'"'"'"' || byte >= 0x80' 'byte == b'"'"'"'"'"''
+mutant dashes-any two_dashes_do_not_become_the_end_of_a_comment write.rt 'text == "--" }' 'text.ends_with("--") }'
+mutant return-swallowed a_carriage_return_at_the_end_takes_no_line_feed write.rt 'if !is_newline(begins) || is_swallowed {' 'if !is_newline(begins) {'
+mutant return-end a_carriage_return_at_the_end_takes_no_line_feed write.rt 'if self.out.as_str().ends_with("\r") { '"'"'\r'"'"' } else { '"'"'\n'"'"' }' ''"'"'\n'"'"''
+mutant return-name a_carriage_return_at_the_end_takes_no_line_feed write.rt '(is_swallowed || (is_space(begins)' '((is_space(begins)'
+mutant nth-comments comments_may_stand_in_a_plus_b micro.rt '        if token.kind() == Kind::Whitespace {
+            continue;
+        }
+        if second.is_none() {' '        if token.kind() == Kind::Whitespace && second.is_none() {
+            continue;
+        }
+        if second.is_none() {'
+mutant nth-more a_plus_b_is_read micro.rt '            third = Some(token);
+        } else {
+            return None;
+        }' '            third = Some(token);
+        }'
+mutant range-comma comments_may_stand_between_ranges micro.rt 'byte == b'"'"','"'"' || byte == b'"'"'+'"'"' || is_space(byte as u32)' 'byte == b'"'"'+'"'"' || is_space(byte as u32)'
+mutant range-space comments_may_stand_between_ranges micro.rt 'byte == b'"'"','"'"' || byte == b'"'"'+'"'"' || is_space(byte as u32)' 'byte == b'"'"','"'"' || byte == b'"'"'+'"'"''
+mutant range-ends comments_may_stand_between_ranges micro.rt 'is_space(byte as u32),
+        None => true' 'is_space(byte as u32),
+        None => false'
+mutant range-again comments_take_no_time_again_and_again micro.rt '            at = after;
+            continue;' '            if is_beside(bytes.get(after)) {
+                at = after;
+                continue;
+            }'
 
 [ ${#names[@]} -gt 0 ] || { echo "error: no defect has such a name" >&2; exit 1; }
 status=0

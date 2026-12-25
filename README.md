@@ -216,6 +216,8 @@ pub fn charset(bytes: &[u8]) -> Option<&str>;
 - **`value`** has escapes read: that of `\6f ld` is `old`. **`text`** is what was written.
 - **Names:** `is_ident`, `is_function`, `is` and `is_at` take capitals for small letters, as CSS does for its own words. Classes and custom properties are not so: compare their `value`.
 - **`text` may have comments in it.** They are given in no other way.
+- **A stray `}` ends `contents`:** those of `a:b}c:d` are the declaration `a` and no more, as the standard has it, and no `Dropped` tells of the rest. `Css::problems` has the `}` as an `UnopenedBlock`. It can only be in a text that is not itself from a block, such as a
+  `style` attribute.
 - **A byte order mark** is read as a character of the first name. Take it off first.
 
 ### Which declarations are valid
@@ -246,8 +248,9 @@ while let Some(item) = items.next() {
 
 ### Small notations
 
-- **`nth`** reads the `An+B` of `:nth-child()` into A and B: `odd` is (2, 1), `-n+3` is (-1, 3), `5` is (0, 5). Numbers beyond an `i32` are its largest or smallest.
-- **`unicode_ranges`** reads a `unicode-range` descriptor. It takes text, since `U+1e3` is not the tokens that it seems to be.
+- **`nth`** reads the `An+B` of `:nth-child()` into A and B: `odd` is (2, 1), `-n+3` is (-1, 3), `5` is (0, 5). Comments and white space may stand between its tokens, but for a `+` at the start. Numbers beyond an `i32` are its largest or smallest.
+- **`unicode_ranges`** reads a `unicode-range` descriptor. It takes text, since `U+1e3` is not the tokens that it seems to be. Comments may stand beside commas and white space, and within a range where its
+  grammar has two tokens.
 - **`charset`** gives the encoding that a sheet's bytes name by `@charset "…";`. To choose one, take the first of these that there is: a byte order mark, the `charset` of the HTTP header, `charset`, the encoding of the document that refers to
   the sheet, UTF-8. snip decodes nothing.
 
@@ -257,13 +260,13 @@ Two things tell what was wrong. `Css::problems` has what concerns tokens and bra
 
 | `ProblemKind` | When |
 |---|---|
-| `UnclosedComment`, `UnclosedString`, `UnclosedUrl` | The text ends within it |
+| `UnclosedComment`, `UnclosedString`, `UnclosedUrl` | The text ends within it. A `\` as the last character of a string or an address is not told of besides |
 | `BrokenString` | A string ends with its line |
 | `BadUrl` | `url()` without quotes has a quote, a `(`, white space or a control character in the address |
-| `BadEscape` | A `\` before a line's end, or at the end of the text outside of a string |
+| `BadEscape` | A `\` before a line's end, or at the end of the text, outside of strings and addresses |
 | `UnclosedBlock`, `UnopenedBlock` | A bracket without the other one |
 
-`Item::Dropped` is what a walk leaves out, and `rule`, `declaration` and `value` have the same as errors:
+`Item::Dropped` is what a walk leaves out on its way, but for what is [after a stray `}`](#reading), and `rule`, `declaration` and `value` have the same as errors:
 
 | `ProblemKind` | When |
 |---|---|
@@ -287,8 +290,10 @@ A `Problem` holds nothing of the text. `Lines` tells the line and column of any 
 ## Limits
 
 - **Length:** `MAX_LENGTH`, 512 MiB, since places are kept in 32 bits. There is no limit on depth.
-- **Time** grows as the text does, also for one that is made to be slow. `conformance/` times 34 kinds: blocks, functions and declarations in each other to any depth, thousands of rules in `@media`, strings and comments without an end, escapes and more.
-- **Memory:** the text, and 16 bytes for each token. Measured, with the text: 3 to 7 times the text for five sheets in use, 17 times for `;;;…`, and 30 times for `(((…`, since open brackets are listed too.
+- **Time** grows as the text does, also for one that is made to be slow. `conformance/` times 37 kinds: blocks, functions and declarations in each other to any depth, thousands of rules in `@media`, strings and comments without an end, escapes and more.
+- **Memory:** the text, and a list with 16 bytes for each token. The list doubles when it is full, so up to 32 bytes for each may be set aside, and 48 for a moment while it grows. An open bracket takes 12 bytes more on the same terms.
+  In use on Linux, where what is set aside and not yet written to does not count, with the text: 3 to 7 times the text for five sheets in use, 17 times for `;;;…` and 30 times for `(((…`, each measured at 2²⁰ tokens and at one more.
+- **`Lines`** takes 8 bytes for each line and for each 1,024 bytes of text, in lists that double too.
 - **Speed:** 1 MB of such a sheet is read in 4 to 5 ms on one ordinary machine.
 
 These cost what they look at, each time:
@@ -326,11 +331,11 @@ These cost what they look at, each time:
   | `urange-parsing`, `anb-parsing`, `serialize-consecutive-tokens` | 94, 67 and 65 | |
 
   The cases were written for the draft of 2021, which kept white space at the ends of a declaration's value: that is not compared. Their files for colors are not used. The other pages of web-platform-tests on CSS syntax need a browser.
-- That what is written is read as the same tokens: for all pairs of 47 pieces that have every kind of token among them, and for random texts with tokens left out, so that others come to stand
-  side by side.
+- That what is written is read as the same tokens: for all pairs of 47 pieces that have every kind of token but white space among them, and for random texts, white space and all, with tokens left out so that others come to
+  stand side by side. **White space beside white space becomes one token,** which the standard allows, and a line's end is added where a broken string or a lone `\` needs one.
 - That time grows as said above.
 
-`tools/mutants.sh` breaks snip in 120 places, one at a time, and a test fails for each.
+`tools/mutants.sh` breaks snip in 130 places, one at a time, and a test fails for each.
 
 Rattle is experimental research software: a proof is checked by that toolchain, under the assumptions that the toolchain's proof report
 states. A program built with proofs off has only the tests.
@@ -348,7 +353,8 @@ states. A program built with proofs off has only the tests.
 ## What it does not do
 
 - **Selectors, properties and their values, media queries, the cascade, colors.** snip gives their tokens.
-- **Making a sheet safe.** What it reads can still load addresses and cover a page. It is a base for such a filter, not one.
+- **Making a sheet safe.** What it reads can still load addresses and cover a page. It is a base for such a filter, not one. `escape_string` and `escape_ident` make CSS and not HTML: a string with `</style>` in it still ends a
+  `style` element.
 - **Making a sheet smaller or prettier,** giving comments, decoding bytes, reading in pieces.
 
 ## Licence

@@ -395,15 +395,19 @@ fn hard(name: &str, n: usize) -> String {
         "@a" => again("@a "),
         "<!--" => again("<!--"),
         "lines" => again("\r"),
+        "comments in a range" => format!("a{{b:U+1{}*/a}}", again("/*x")),
+        "comments between ranges" => format!("a{{b:{}U+1}}", again("U+1/**/,")),
+        "comments in An+B" => format!("a{{b:n{0}+{0} 3}}", " /**/".repeat(n / 10)),
         _ => panic!("no such text"),
     }
 }
 
-const HARD: [&str; 34] = [
+const HARD: [&str; 37] = [
     "rules", "rules in @media", "empty rules in @media", "custom properties in @media", "a:b{ in each other", "a:{ in each other", "a{ in each other",
     "--a:{ in each other", "@a{ in each other", "( in each other", "f( in each other", "blocks with a broken string", ")", ";", ",", "names", "comments",
     "a comment without an end", "a string without an end", "broken strings", "an address without an end", "bad addresses", "a long name", "escapes",
     "backslashes", "broken escapes", "digits", "numbers", "!", "!important", "colons", "@a", "<!--", "lines",
+    "comments in a range", "comments between ranges", "comments in An+B",
 ];
 
 /// Reads `source`, goes over all that is in it at every level, and asks of each declaration what most programs ask. It gives the times for the
@@ -428,6 +432,8 @@ fn work(source: &str, refuse: bool) -> (u128, u128) {
                     }
                     Item::Declaration(declaration) => {
                         found += declaration.value().split_commas().len();
+                        found += nth(declaration.value()).is_some() as usize;
+                        found += unicode_ranges(declaration.value().text()).map_or(0, |ranges| ranges.len());
                         if refuse || !declaration.value().is_declaration_value() {
                             items.not_valid();
                         }
@@ -474,7 +480,7 @@ fn run_times(only: &[&str]) -> bool {
     is_right
 }
 
-/// The kinds and values of the tokens of `css` but white space, and without the tokens whose place is a multiple of `step`.
+/// The tokens of `css` without those whose place is a multiple of `step`.
 fn kept(css: &Css, step: usize) -> Vec<Token<'_>> {
     css.tokens().enumerate().filter(|(index, _)| index % step != step - 1).map(|(_, token)| token).collect()
 }
@@ -485,8 +491,24 @@ fn run_written(name: &str) -> bool {
     let source = std::fs::read_to_string(name).expect(name);
     let mut wrong = 0;
     let mut count = 0;
+    // White space beside white space is one token once it is written. After a broken string and a lone `\` there is always some.
     let named = |tokens: &[Token<'_>]| -> Vec<(Kind, String)> {
-        tokens.iter().filter(|token| token.kind() != Kind::Whitespace).map(|token| (token.kind(), token.value().into_owned())).collect()
+        let mut out: Vec<(Kind, String)> = Vec::new();
+        let mut needs_space = false;
+        for token in tokens {
+            let is_space = token.kind() == Kind::Whitespace;
+            if needs_space && !is_space {
+                out.push((Kind::Whitespace, String::new()));
+            }
+            if !is_space || out.last().map_or(true, |last| last.0 != Kind::Whitespace) {
+                out.push((token.kind(), token.value().into_owned()));
+            }
+            needs_space = token.kind() == Kind::BadString || token.is_delim('\\');
+        }
+        if needs_space {
+            out.push((Kind::Whitespace, String::new()));
+        }
+        out
     };
     for case in json::parse(&source).list() {
         let text = case.list()[1].as_text().expect("a text");

@@ -258,10 +258,9 @@ mutant range-ends comments_may_stand_between_ranges micro.rt 'is_space(byte as u
         None => true' 'is_space(byte as u32),
         None => false'
 mutant range-again comments_take_no_time_again_and_again micro.rt '            at = after;
-            continue;' '            if is_beside(bytes.get(after)) {
-                at = after;
-                continue;
-            }'
+            continue;' '            let _ = after;
+            at = at.saturating_add(3);
+            continue;'
 mutant range-stops what_is_no_range_is_seen_at_once micro.rt 'if !is_in_ranges(byte) {' 'if false {'
 
 [ ${#names[@]} -gt 0 ] || { echo "error: no defect has such a name" >&2; exit 1; }

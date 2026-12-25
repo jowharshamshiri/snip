@@ -198,6 +198,24 @@ impl Css {
         Values { css: self, start: 0, end: self.count() }
     }
 
+    /// How many tokens there are.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// The token `index`, counted from 0 in the order of `tokens`.
+    pub fn get(&self, index: usize) -> Option<Token<'_>> {
+        if index < self.records.len() { Some(self.token(small(index))) } else { None }
+    }
+
+    /// The tokens from `start` to before `end`, as `Token::index` counts them, for a program that keeps places of its own in a text. Both should be
+    /// where a component value begins or ends: brackets that they part are not told of. Beyond the last token there is nothing.
+    pub fn between(&self, start: usize, end: usize) -> Values<'_> {
+        let end = if end < self.records.len() { end } else { self.records.len() };
+        let start = if start < end { start } else { end };
+        Values { css: self, start: small(start), end: small(end) }
+    }
+
     /// The rules of a style sheet (§5.4.3). Declarations are none here.
     pub fn rules(&self) -> Items<'_>
         ensures ends { specs.items_left result < specs.endless }
@@ -378,6 +396,11 @@ impl<'c> Token<'c> {
 
     pub fn kind(self) -> Kind {
         self.record().kind
+    }
+
+    /// Its number among all tokens, from 0. `Css::get` gives the token back.
+    pub fn index(self) -> usize {
+        self.index as usize
     }
 
     /// The first byte of `Css::text` that it was made from.
@@ -595,6 +618,11 @@ impl<'c> Values<'c> {
     /// Whether there is no token at all.
     pub fn is_empty(self) -> bool {
         self.start >= self.end
+    }
+
+    /// The number of their first token, and the one after their last. `Css::between` gives them back.
+    pub fn indices(self) -> (usize, usize) {
+        (self.start as usize, self.end as usize)
     }
 
     /// The bytes of `Css::text` that they were made from.

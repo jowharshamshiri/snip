@@ -81,6 +81,9 @@ impl Css {
     pub fn text(&self) -> &str;
     pub fn tokens(&self) -> Tokens<'_>;
     pub fn values(&self) -> Values<'_>;
+    pub fn len(&self) -> usize;
+    pub fn get(&self, index: usize) -> Option<Token<'_>>;
+    pub fn between(&self, start: usize, end: usize) -> Values<'_>;
     pub fn rules(&self) -> Items<'_>;
     pub fn contents(&self) -> Items<'_>;
     pub fn declarations(&self) -> Items<'_>;
@@ -118,6 +121,7 @@ impl<'c> Values<'c> {
     pub fn iter(self) -> Parts<'c>;
     pub fn tokens(self) -> Tokens<'c>;
     pub fn is_empty(self) -> bool;
+    pub fn indices(self) -> (usize, usize);
     pub fn range(self) -> (usize, usize);
     pub fn text(self) -> &'c str;
     pub fn closed_text(self) -> Cow<'c, str>;
@@ -130,6 +134,7 @@ impl<'c> Values<'c> {
 pub struct Token<'c>;                      // Clone, Copy
 impl<'c> Token<'c> {
     pub fn kind(self) -> Kind;
+    pub fn index(self) -> usize;
     pub fn start(self) -> usize;
     pub fn end(self) -> usize;
     pub fn text(self) -> &'c str;
@@ -213,6 +218,8 @@ pub fn charset(bytes: &[u8]) -> Option<&str>;
   depth, with the closing ones.
 - **Rules in rules:** `rule.block()` is values, and their `contents` are its declarations and rules. snip does not go down by itself, and never calls itself. If your program does, count the levels, since a sheet may have
   millions.
+- **Places:** each token has a number, `Token::index`, and `Values::indices` are two of them. A program that parses values itself, forward and back, can keep those: `Css::get` and `Css::between` give the token and the values again. The number
+  after a component value is `token.whole().indices().1`.
 - **`value`** has escapes read: that of `\6f ld` is `old`. **`text`** is what was written.
 - **Names:** `is_ident`, `is_function`, `is` and `is_at` take capitals for small letters, as CSS does for its own words. Classes and custom properties are not so: compare their `value`.
 - **`text` may have comments in it.** They are given in no other way.

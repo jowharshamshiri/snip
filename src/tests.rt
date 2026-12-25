@@ -1018,3 +1018,20 @@ fn what_is_no_range_is_seen_at_once() {
     let (few, many) = (asked_at_each_level(500), asked_at_each_level(5000));
     assert!(many <= few.max(200).saturating_mul(40));
 }
+
+#[test]
+#[partial]
+#[unconfined]
+fn tokens_are_found_by_number() {
+    let css = read("a f(b c) d(e");
+    assert!(css.len() == 10 && css.get(2).unwrap().is_function("f") && css.get(2).unwrap().index() == 2 && css.get(10).is_none());
+    assert!(css.get(2).unwrap().whole().indices() == (2, 7) && css.get(2).unwrap().block().unwrap().indices() == (3, 6));
+    assert!(css.between(2, 7).text() == "f(b c)" && css.between(8, 99).closed_text().as_ref() == "d(e)" && css.values().indices() == (0, 10));
+    for (start, end) in [(3, 3), (5, 2), (99, 100), (10, 10), (usize::MAX, usize::MAX)] {
+        let none = css.between(start, end);
+        assert!(none.is_empty() && none.text() == "" && none.tokens().count() == 0 && none.split_commas().len() == 1 && !none.is_declaration_value());
+    }
+    for (index, token) in css.tokens().enumerate() {
+        assert!(token.index() == index && css.get(index).unwrap().start() == token.start());
+    }
+}

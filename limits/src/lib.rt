@@ -105,6 +105,9 @@ pub fn size(sheet: String) -> usize {
         Err(error) => return error.to_string().len(),
     };
     let mut sum = css.text().len().saturating_add(css.values().text().len());
+    if let Some(token) = css.get(css.len() / 2) {
+        sum = sum.saturating_add(css.between(token.index(), token.whole().indices().1).text().len());
+    }
     for item in css.declarations() {
         sum = sum.saturating_add(match item {
             Item::Rule(rule) => of_rule(rule),

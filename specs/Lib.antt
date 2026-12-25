@@ -1,0 +1,10 @@
+-- Copyright 2026 The snip contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions may do beside giving their results, that the iterators end, and that an problem is written as some text.
+
+pub mod Allows
+pub mod Iterators
+pub from Iterators use *
+pub mod Text
+pub from Text use any_text

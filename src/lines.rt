@@ -1,0 +1,85 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lines and columns.
+
+
+/// How many bytes are between two marks.
+const STEP: usize = 1024;
+
+/// Tells the line and column of places in a text, each in little time however long the text and its lines are.
+#[derive(Drop)]
+pub struct Lines<'t> {
+    text: &'t str,
+    /// The byte where each line begins.
+    starts: Vec<usize>,
+    /// How many characters begin before each byte that is a multiple of `STEP`.
+    marks: Vec<usize>,
+}
+
+/// Whether a character begins with `byte`.
+fn begins(byte: u8) -> bool {
+    byte < 0x80 || byte >= 0xC0
+}
+
+impl<'t> Lines<'t> {
+    /// Goes over `text` once.
+    pub fn new(text: &'t str) -> Lines<'t> {
+        let mut starts: Vec<usize> = Vec::new();
+        let mut marks: Vec<usize> = Vec::new();
+        starts.push(0);
+        let mut characters: usize = 0;
+        let mut at: usize = 0;
+        let mut before: u8 = 0;
+        for &byte in text.as_bytes() {
+            if at % STEP == 0 {
+                marks.push(characters);
+            }
+            // A line begins after CR LF, and after a CR, LF or FF alone.
+            if before == b'\n' || before == 0x0C || (before == b'\r' && byte != b'\n') {
+                starts.push(at);
+            }
+            if begins(byte) {
+                characters = characters.saturating_add(1);
+            }
+            before = byte;
+            at = at.saturating_add(1);
+        }
+        if before == b'\n' || before == 0x0C || before == b'\r' {
+            starts.push(at);
+        }
+        if at % STEP == 0 {
+            marks.push(characters);
+        }
+        Lines { text, starts, marks }
+    }
+
+    /// How many characters begin before the byte `at`.
+    fn characters(&self, at: usize) -> usize {
+        let mark = at / STEP;
+        let mut count = match self.marks.get(mark) {
+            Some(&count) => count,
+            None => 0,
+        };
+        for &byte in self.text.as_bytes().get(mark.saturating_mul(STEP)..at).unwrap_or(&[]) {
+            if begins(byte) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    /// The line and the column of the byte `at`, both from 1. A column counts characters. A place behind the text is its end.
+    pub fn position(&self, at: usize) -> (usize, usize) {
+        let at = if at > self.text.len() { self.text.len() } else { at };
+        let line = match self.starts.binary_search(&at) {
+            Ok(index) => index.saturating_add(1),
+            Err(index) => index,
+        };
+        let start = match self.starts.get(line.saturating_sub(1)) {
+            Some(&start) => start,
+            None => 0,
+        };
+        (line, self.characters(at).saturating_sub(self.characters(start)).saturating_add(1))
+    }
+}

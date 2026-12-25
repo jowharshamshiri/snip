@@ -1,0 +1,733 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A text as one list of tokens, in which each opening token knows its closing one, and the views on it.
+
+use crate::chars::{self, Source};
+use crate::items::{self, Declaration, Items, Place, Rule};
+use crate::problem::{Problem, Problems};
+use crate::scan::{CUT, ESCAPED, ID, INTEGER, Scanner, UNFINISHED};
+use std::borrow::Cow;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// The longest text that is read, in bytes: 512 MiB. Places are kept in 32 bits.
+pub const MAX_LENGTH: usize = 536_870_912;
+
+/// The text is longer than `MAX_LENGTH`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLong;
+
+impl Display for TooLong {
+    // It writes some text, so writing it into a string never fails.
+    ghost shows = { λ _. Some specs.any_text };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(text_of(*self))
+    }
+}
+
+fn text_of(_: TooLong) -> &'static str {
+    "the text is longer than 512 MiB"
+}
+
+impl Error for TooLong {}
+
+/// The kinds of tokens (CSS Syntax 3 §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A name, such as `red` or `--gap`.
+    Ident,
+    /// A name with its `(`. What is up to the `)` is in it.
+    Function,
+    /// `@media`.
+    AtKeyword,
+    /// `#main` or `#0af`.
+    Hash,
+    String,
+    /// A string that is cut by the end of its line.
+    BadString,
+    /// `url(…)` with an address without quotes. With quotes it is a `Function`.
+    Url,
+    BadUrl,
+    /// Any one character that is nothing else.
+    Delim,
+    Number,
+    Percentage,
+    /// A number with a unit.
+    Dimension,
+    /// White space, however much.
+    Whitespace,
+    /// `<!--`.
+    Cdo,
+    /// `-->`.
+    Cdc,
+    Colon,
+    Semicolon,
+    Comma,
+    OpenSquare,
+    CloseSquare,
+    OpenParen,
+    CloseParen,
+    OpenCurly,
+    CloseCurly,
+}
+
+/// No token.
+pub(crate) const NONE: u32 = 0xFFFF_FFFF;
+
+/// `number` in 32 bits. No text within `MAX_LENGTH` has a larger one than fits.
+fn small(number: usize) -> u32 {
+    if number < NONE as usize { number as u32 } else { NONE }
+}
+
+/// A token as it is kept, in 16 bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct Record {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// For an opening token the index of its closing one, and the other way round, or `NONE`; for a dimension the place of its unit;
+    /// for an address the place where it begins.
+    pub(crate) middle: u32,
+    pub(crate) kind: Kind,
+    pub(crate) flags: u8,
+}
+
+/// A text of CSS, read into tokens.
+#[derive(Drop)]
+pub struct Css {
+    pub(crate) text: String,
+    pub(crate) records: Vec<Record>,
+    /// The opening tokens that nothing closes, in order.
+    open: Vec<u32>,
+    /// The bad strings and addresses, and the closing tokens that nothing opens, in order.
+    bad: Vec<u32>,
+    /// The place of a comment without an end.
+    pub(crate) comment: Option<usize>,
+}
+
+pub(crate) fn opens(kind: Kind) -> bool {
+    kind == Kind::OpenCurly || kind == Kind::OpenParen || kind == Kind::OpenSquare || kind == Kind::Function
+}
+
+pub(crate) fn closes(kind: Kind) -> bool {
+    kind == Kind::CloseCurly || kind == Kind::CloseParen || kind == Kind::CloseSquare
+}
+
+/// The first of `places`, which are in order, that is not under `from`.
+fn first_from(places: &[u32], from: u32) -> usize {
+    match places.binary_search(&from) {
+        Ok(index) => index,
+        Err(index) => index,
+    }
+}
+
+impl Css {
+    /// Reads `text`, of which it keeps a copy. Any text is CSS of some kind: only one over `MAX_LENGTH` is refused.
+    ///
+    /// All places are bytes of `text`. A byte order mark is a character like others here, so take it off before.
+    pub fn new(text: &str) -> Result<Css, TooLong> {
+        Css::from_string(String::from(text))
+    }
+
+    /// Reads `text`, and keeps it.
+    pub fn from_string(text: String) -> Result<Css, TooLong> {
+        if text.len() > MAX_LENGTH {
+            return Err(TooLong);
+        }
+        let mut records: Vec<Record> = Vec::new();
+        // The blocks that are open: the opening token, and the kind that closes it.
+        let mut within: Vec<(u32, Kind)> = Vec::new();
+        let mut bad: Vec<u32> = Vec::new();
+        let mut comment: Option<usize> = None;
+        let mut scanner = Scanner::new(text.as_str());
+        for _ in 0..text.len() {
+            comment = scanner.comments();
+            if scanner.at >= text.len() {
+                break;
+            }
+            let start = scanner.at;
+            let kind = scanner.token();
+            let index = small(records.len());
+            let mut middle = small(scanner.middle);
+            if kind == Kind::BadString || kind == Kind::BadUrl {
+                bad.push(index);
+            } else if opens(kind) {
+                middle = NONE;
+                within.push((index, match kind {
+                    Kind::OpenCurly => Kind::CloseCurly,
+                    Kind::OpenSquare => Kind::CloseSquare,
+                    _ => Kind::CloseParen,
+                }));
+            } else if closes(kind) {
+                middle = NONE;
+                match within.last() {
+                    Some(&(opener, closer)) if closer == kind => {
+                        middle = opener;
+                        within.pop();
+                        if let Some(record) = records.get_mut(opener as usize) {
+                            record.middle = index;
+                        }
+                    }
+                    _ => bad.push(index),
+                }
+            }
+            records.push(Record { start: small(start), end: small(scanner.at), middle, kind, flags: scanner.flags });
+        }
+        let mut open: Vec<u32> = Vec::new();
+        for (opener, _) in within {
+            open.push(opener);
+        }
+        Ok(Css { text, records, open, bad, comment })
+    }
+
+    /// The text that was read, as it was given.
+    pub fn text(&self) -> &str {
+        self.text.as_str()
+    }
+
+    /// All tokens, in order, those in blocks and functions too. Comments are none.
+    pub fn tokens(&self) -> Tokens<'_>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        self.values().tokens()
+    }
+
+    /// All of it as component values.
+    pub fn values(&self) -> Values<'_> {
+        Values { css: self, start: 0, end: self.count() }
+    }
+
+    /// The rules of a style sheet (§5.4.3). Declarations are none here.
+    pub fn rules(&self) -> Items<'_>
+        ensures ends { specs.items_left result < specs.endless }
+    {
+        Items::new(self, 0, self.count(), Place::Sheet)
+    }
+
+    /// The declarations and rules of a block's contents (§5.4.4), which a `style` attribute has too.
+    pub fn contents(&self) -> Items<'_>
+        ensures ends { specs.items_left result < specs.endless }
+    {
+        Items::new(self, 0, self.count(), Place::Block)
+    }
+
+    /// The declarations of a list that can hold no rules (§5.4.5), as CSSOM reads `cssText`: anything else is dropped up to the next
+    /// semicolon, but for a rule with an `@`, which is dropped up to its own end.
+    pub fn declarations(&self) -> Items<'_>
+        ensures ends { specs.items_left result < specs.endless }
+    {
+        Items::new(self, 0, self.count(), Place::List)
+    }
+
+    /// The one rule that the text is (§5.4.6).
+    pub fn rule(&self) -> Result<Rule<'_>, Problem> {
+        items::one_rule(self)
+    }
+
+    /// The one declaration that the text is, without a semicolon (§5.4.7).
+    pub fn declaration(&self) -> Result<Declaration<'_>, Problem> {
+        items::one_declaration(self)
+    }
+
+    /// The one component value that the text is (§5.4.8): a token, or a block or function with all that is in it.
+    pub fn value(&self) -> Result<Token<'_>, Problem> {
+        items::one_value(self)
+    }
+
+    /// What is wrong with the tokens and blocks, in order. What the walk over rules and declarations leaves out is not among it: that is
+    /// `Item::Dropped`.
+    pub fn problems(&self) -> Problems<'_>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        Problems::new(self)
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        small(self.records.len())
+    }
+
+    /// What the token `index` is; white space behind the last.
+    pub(crate) fn kind(&self, index: u32) -> Kind {
+        match self.records.get(index as usize) {
+            Some(record) => record.kind,
+            None => Kind::Whitespace,
+        }
+    }
+
+    /// The index after the component value that begins at `index`.
+    pub(crate) fn after(&self, index: u32) -> u32 {
+        let Some(record) = self.records.get(index as usize) else { return self.count() };
+        if opens(record.kind) {
+            if record.middle == NONE {
+                return self.count();
+            }
+            if record.middle > index {
+                return record.middle.saturating_add(1);
+            }
+        }
+        index.saturating_add(1)
+    }
+
+    /// The first token from `index` to `end` that is not white space, or `end`.
+    pub(crate) fn skip_space(&self, index: u32, end: u32) -> u32
+        ensures { index ≤ result }
+    {
+        for at in index..end {
+            if self.kind(at) != Kind::Whitespace {
+                return at;
+            }
+        }
+        if index > end { index } else { end }
+    }
+
+    /// Whether the token `index` is the character `wanted`.
+    pub(crate) fn has_delim(&self, index: u32, wanted: &str) -> bool {
+        self.kind(index) == Kind::Delim && self.piece(index) == wanted
+    }
+
+    /// The text of the token `index`.
+    pub(crate) fn piece(&self, index: u32) -> &str {
+        match self.records.get(index as usize) {
+            Some(record) => self.slice(record.start, record.end),
+            None => "",
+        }
+    }
+
+    pub(crate) fn slice(&self, start: u32, end: u32) -> &str {
+        self.text.as_str().get(start as usize..end as usize).unwrap_or("")
+    }
+
+    /// The bytes that the tokens from `start` to `end` were made from.
+    pub(crate) fn range(&self, start: u32, end: u32) -> (usize, usize) {
+        let Some(first) = self.records.get(start as usize) else { return (self.text.len(), self.text.len()) };
+        if end <= start {
+            return (first.start as usize, first.start as usize);
+        }
+        match self.records.get((end - 1) as usize) {
+            Some(last) => (first.start as usize, last.end as usize),
+            None => (first.start as usize, self.text.len()),
+        }
+    }
+
+    pub(crate) fn token(&self, index: u32) -> Token<'_> {
+        Token { css: self, index }
+    }
+
+    /// The text of the tokens from `start` to `end`, with what the end of the text left open closed.
+    fn closed(&self, start: u32, end: u32) -> Cow<'_, str> {
+        let (from, to) = self.range(start, end);
+        let text = self.text.as_str().get(from..to).unwrap_or("");
+        if start >= end || end < self.count() {
+            return Cow::Borrowed(text);
+        }
+        let flags = match self.records.get((end - 1) as usize) {
+            Some(record) => record.flags,
+            None => 0,
+        };
+        let first = first_from(self.open.as_slice(), start);
+        if flags & (CUT | UNFINISHED) == 0 && first >= self.open.len() {
+            return Cow::Borrowed(text);
+        }
+        let last = self.kind(end - 1);
+        let mut out = String::new();
+        if flags & CUT != 0 {
+            // The `\` is the last byte. In a string it stands for nothing.
+            out.push_str(text.get(..text.len().saturating_sub(1)).unwrap_or(""));
+            if last != Kind::String {
+                out.push('\u{FFFD}');
+            }
+        } else {
+            out.push_str(text);
+        }
+        if flags & UNFINISHED != 0 {
+            out.push_str(if last != Kind::String {
+                ")"
+            } else if self.piece(end - 1).starts_with("'") {
+                "'"
+            } else {
+                "\""
+            });
+        }
+        for &opener in self.open.get(first..).unwrap_or(&[]).iter().rev() {
+            out.push(match self.kind(opener) {
+                Kind::OpenCurly => '}',
+                Kind::OpenSquare => ']',
+                _ => ')',
+            });
+        }
+        Cow::Owned(out)
+    }
+}
+
+/// A token of a `Css`. A copy costs nothing. That of a block or a function is its opening one, and `block` gives what is in it.
+#[derive(Clone, Copy)]
+pub struct Token<'c> {
+    pub(crate) css: &'c Css,
+    pub(crate) index: u32,
+}
+
+impl<'c> Token<'c> {
+    fn record(self) -> Record {
+        match self.css.records.get(self.index as usize) {
+            Some(&record) => record,
+            None => Record { start: 0, end: 0, middle: NONE, kind: Kind::Whitespace, flags: 0 },
+        }
+    }
+
+    pub fn kind(self) -> Kind {
+        self.record().kind
+    }
+
+    /// The first byte of `Css::text` that it was made from.
+    pub fn start(self) -> usize {
+        self.record().start as usize
+    }
+
+    /// The byte after its last. For a function that is the one after its `(`.
+    pub fn end(self) -> usize {
+        self.record().end as usize
+    }
+
+    /// Its text as it was written, for a block or a function only that of the opening token.
+    pub fn text(self) -> &'c str {
+        self.css.piece(self.index)
+    }
+
+    /// `text`, with a string, an address or an escape closed that the end of the text cut.
+    pub fn closed_text(self) -> Cow<'c, str> {
+        if opens(self.kind()) {
+            return Cow::Borrowed(self.text());
+        }
+        self.css.closed(self.index, self.index.saturating_add(1))
+    }
+
+    /// It, and for a block or a function all that is in it and its closing token.
+    pub fn whole(self) -> Values<'c> {
+        Values { css: self.css, start: self.index, end: self.css.after(self.index) }
+    }
+
+    /// The name of an `Ident`, `Function`, `AtKeyword` or `Hash`, without the `(`, `@` or `#`; what a `String` or `Url` says; the unit of a
+    /// `Dimension`; the character of a `Delim`. It is empty for all other kinds.
+    ///
+    /// Escapes are read. Only a value with one, or with U+0000, is made anew each time that it is asked for; others are lent.
+    pub fn value(self) -> Cow<'c, str> {
+        let record = self.record();
+        let css = self.css;
+        let (raw, source) = match record.kind {
+            Kind::Ident | Kind::Delim => (css.slice(record.start, record.end), Source::Name),
+            Kind::Function => (css.slice(record.start, record.end.saturating_sub(1)), Source::Name),
+            Kind::AtKeyword | Kind::Hash => (css.slice(record.start.saturating_add(1), record.end), Source::Name),
+            Kind::Dimension => (css.slice(record.middle, record.end), Source::Name),
+            Kind::String => {
+                let end = if record.flags & UNFINISHED != 0 { record.end } else { record.end.saturating_sub(1) };
+                (css.slice(record.start.saturating_add(1), end), Source::String)
+            }
+            Kind::Url => (css.slice(record.middle, record.end), Source::Url),
+            _ => return Cow::Borrowed(""),
+        };
+        if record.kind == Kind::Delim {
+            // A `\` is one only where it is no escape.
+            return Cow::Borrowed(if raw == "\0" { "\u{FFFD}" } else { raw });
+        }
+        if record.flags & ESCAPED != 0 {
+            return Cow::Owned(chars::unescape(raw, source));
+        }
+        if source == Source::Url {
+            let mut length: usize = 0;
+            for &byte in raw.as_bytes() {
+                if byte == b')' || chars::is_space(byte as u32) {
+                    break;
+                }
+                length = length.saturating_add(1);
+            }
+            return Cow::Borrowed(raw.get(..length).unwrap_or(""));
+        }
+        Cow::Borrowed(raw)
+    }
+
+    /// Whether it is the name `name`, in capitals or not, as CSS compares its own words. Names that authors choose, such as those of classes
+    /// and custom properties, are compared by `value`.
+    pub fn is_ident(self, name: &str) -> bool {
+        self.kind() == Kind::Ident && self.has_value(name)
+    }
+
+    /// Whether it is the function `name`, in capitals or not.
+    pub fn is_function(self, name: &str) -> bool {
+        self.kind() == Kind::Function && self.has_value(name)
+    }
+
+    pub(crate) fn has_value(self, name: &str) -> bool {
+        self.value().as_ref().eq_ignore_ascii_case(name)
+    }
+
+    /// Whether it is the single character `c`, which is no token of another kind.
+    pub fn is_delim(self, c: char) -> bool {
+        self.kind() == Kind::Delim && self.value().as_ref().chars().next() == Some(c)
+    }
+
+    /// Whether the token before it is the single character `c`, with nothing but comments between them.
+    pub fn follows(self, c: char) -> bool {
+        self.index > 0 && Token { css: self.css, index: self.index - 1 }.is_delim(c)
+    }
+
+    /// Whether it is a `Hash` that could be an identifier, as a selector asks: `#main`, and not `#0af`.
+    pub fn is_id(self) -> bool {
+        self.kind() == Kind::Hash && self.record().flags & ID != 0
+    }
+
+    /// The number of a `Number`, `Percentage` or `Dimension`.
+    pub fn number(self) -> Option<Number<'c>> {
+        let record = self.record();
+        let end = match record.kind {
+            Kind::Number => record.end,
+            Kind::Percentage => record.end.saturating_sub(1),
+            Kind::Dimension => record.middle,
+            _ => return None,
+        };
+        Some(Number { text: self.css.slice(record.start, end), is_integer: record.flags & INTEGER != 0 })
+    }
+
+    /// The unit of a `Dimension`, as it was written: compare it without regard to capitals.
+    pub fn unit(self) -> Option<Cow<'c, str>> {
+        if self.kind() == Kind::Dimension { Some(self.value()) } else { None }
+    }
+
+    /// The address of `url(a.png)` or `url("a.png")`.
+    pub fn url(self) -> Option<Cow<'c, str>> {
+        if self.kind() == Kind::Url {
+            return Some(self.value());
+        }
+        if !self.is_function("url") {
+            return None;
+        }
+        let inside = self.block()?;
+        let first = Token { css: self.css, index: self.css.skip_space(inside.start, inside.end) };
+        if first.index < inside.end && first.kind() == Kind::String { Some(first.value()) } else { None }
+    }
+
+    /// What is in a function or a block of any of the three kinds of brackets. If nothing closes it, that is all the rest.
+    pub fn block(self) -> Option<Values<'c>> {
+        let record = self.record();
+        if !opens(record.kind) {
+            return None;
+        }
+        let end = if record.middle == NONE { self.css.count() } else { record.middle };
+        Some(Values { css: self.css, start: self.index.saturating_add(1), end })
+    }
+}
+
+/// A number, as it was written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Number<'c> {
+    text: &'c str,
+    is_integer: bool,
+}
+
+impl<'c> Number<'c> {
+    /// Its text, without the `%` or the unit.
+    pub fn text(self) -> &'c str {
+        self.text
+    }
+
+    /// Whether it has neither a point nor an exponent.
+    pub fn is_integer(self) -> bool {
+        self.is_integer
+    }
+
+    /// Whether it begins with `+` or `-`.
+    pub fn has_sign(self) -> bool {
+        self.text.starts_with("+") || self.text.starts_with("-")
+    }
+
+    /// The nearest number that an `f64` has. One that is too large is `f64::MAX`, or `f64::MIN` below zero: it is always finite.
+    pub fn value(self) -> f64 {
+        match self.text.parse::<f64>() {
+            Ok(value) => {
+                if value > f64::MAX {
+                    f64::MAX
+                } else if value < f64::MIN {
+                    f64::MIN
+                } else {
+                    value
+                }
+            }
+            Err(_) => 0.0,
+        }
+    }
+
+    /// Its value if it `is_integer` and an `i64` has it.
+    pub fn integer(self) -> Option<i64> {
+        if !self.is_integer {
+            return None;
+        }
+        match self.text.parse::<i64>() {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
+    }
+}
+
+/// Component values beside each other: a prelude, a declaration's value, what is in a block. A copy costs nothing.
+#[derive(Clone, Copy)]
+pub struct Values<'c> {
+    pub(crate) css: &'c Css,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+impl<'c> Values<'c> {
+    /// The component values one after another: for a block or a function its opening token alone, whose `block` has the rest.
+    pub fn iter(self) -> Parts<'c>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        Parts { css: self.css, at: self.start, end: self.end }
+    }
+
+    /// All tokens, those in blocks and functions and the closing ones too.
+    pub fn tokens(self) -> Tokens<'c>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        Tokens { css: self.css, at: self.start, end: self.end }
+    }
+
+    /// Whether there is no token at all.
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    /// The bytes of `Css::text` that they were made from.
+    pub fn range(self) -> (usize, usize) {
+        self.css.range(self.start, self.end)
+    }
+
+    /// Their text as it was written, with the comments between them.
+    pub fn text(self) -> &'c str {
+        let (start, end) = self.range();
+        self.css.text.as_str().get(start..end).unwrap_or("")
+    }
+
+    /// `text`, with what the end of the text left open closed: an escape, a string, an address, functions and blocks. Only then is it made
+    /// anew; else it is lent. Use it wherever something is written after it.
+    pub fn closed_text(self) -> Cow<'c, str> {
+        self.css.closed(self.start, self.end)
+    }
+
+    /// Without the white space at both ends. It goes over all of them, but not into blocks.
+    pub fn trimmed(self) -> Values<'c> {
+        let start = self.css.skip_space(self.start, self.end);
+        let mut end = start;
+        let mut at = start;
+        for _ in start..self.end {
+            if at >= self.end {
+                break;
+            }
+            let after = self.css.after(at);
+            if self.css.kind(at) != Kind::Whitespace {
+                end = after;
+            }
+            at = after;
+        }
+        Values { css: self.css, start, end: if end > self.end { self.end } else { end } }
+    }
+
+    /// The parts between the commas, with white space as it is. There is one more than there are commas. Those in blocks and functions do not
+    /// count.
+    pub fn split_commas(self) -> Vec<Values<'c>> {
+        let mut out: Vec<Values<'c>> = Vec::new();
+        let mut from = self.start;
+        let mut at = self.start;
+        for _ in self.start..self.end {
+            if at >= self.end {
+                break;
+            }
+            if self.css.kind(at) == Kind::Comma {
+                out.push(Values { css: self.css, start: from, end: at });
+                from = at.saturating_add(1);
+            }
+            at = self.css.after(at);
+        }
+        out.push(Values { css: self.css, start: from, end: self.end });
+        out
+    }
+
+    /// Whether they may be a declaration's value at all (`<declaration-value>`, §7.2): there is one that is not white space, no bad string or
+    /// address and no closing token too many in them at any depth, and no `;` and no `!` outside of blocks and functions.
+    ///
+    /// It goes over all of them but not into blocks, so it is cheap at each level of a deep sheet.
+    pub fn is_declaration_value(self) -> bool {
+        let bad = first_from(self.css.bad.as_slice(), self.start);
+        if let Some(&index) = self.css.bad.get(bad) {
+            if index < self.end {
+                return false;
+            }
+        }
+        let mut has_any = false;
+        for token in self.iter() {
+            let kind = token.kind();
+            if kind == Kind::Semicolon || (kind == Kind::Delim && token.text() == "!") {
+                return false;
+            }
+            if kind != Kind::Whitespace {
+                has_any = true;
+            }
+        }
+        has_any
+    }
+
+    /// The declarations and rules that they are, if they are what is in a block.
+    pub fn contents(self) -> Items<'c>
+        ensures ends { specs.items_left result < specs.endless }
+    {
+        Items::new(self.css, self.start, self.end, Place::Block)
+    }
+}
+
+/// Tokens in order, those in blocks and functions too.
+#[derive(Clone, Copy)]
+pub struct Tokens<'c> {
+    css: &'c Css,
+    at: u32,
+    end: u32,
+}
+
+impl<'c> Iterator for Tokens<'c> {
+    type Item = Token<'c>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_token };
+    ghost remaining = { specs.tokens_left };
+
+    fn next(&mut self) -> Option<Token<'c>> {
+        if self.at >= self.end {
+            return None;
+        }
+        let index = self.at;
+        self.at += 1;
+        Some(Token { css: self.css, index })
+    }
+}
+
+/// Component values in order.
+#[derive(Clone, Copy)]
+pub struct Parts<'c> {
+    css: &'c Css,
+    at: u32,
+    end: u32,
+}
+
+impl<'c> Iterator for Parts<'c> {
+    type Item = Token<'c>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_part };
+    ghost remaining = { specs.parts_left };
+
+    fn next(&mut self) -> Option<Token<'c>> {
+        if self.at >= self.end {
+            return None;
+        }
+        let index = self.at;
+        let after = self.css.after(index);
+        self.at = if after > index { after } else { self.end };
+        Some(Token { css: self.css, index })
+    }
+}

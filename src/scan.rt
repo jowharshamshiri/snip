@@ -1,0 +1,394 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The tokenizer (CSS Syntax 3 §4), over the bytes of the text as it was given: what preprocessing replaces is read as what
+//! it would become.
+
+use crate::chars::{self, END, is_digit, is_name, is_name_start, is_newline, is_space};
+use crate::css::Kind;
+
+/// The token has a `\` or U+0000 in it, so its value is not a piece of the text.
+pub(crate) const ESCAPED: u8 = 1;
+/// The text ends before the string or the address does.
+pub(crate) const UNFINISHED: u8 = 2;
+/// The text ends with the `\` of an escape.
+pub(crate) const CUT: u8 = 4;
+/// The `#name` could be an identifier.
+pub(crate) const ID: u8 = 8;
+/// The number has neither a point nor an exponent.
+pub(crate) const INTEGER: u8 = 16;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Scanner<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) at: usize,
+    /// What is found out of the token that is being read.
+    pub(crate) flags: u8,
+    /// Where the unit of its number begins, or its address.
+    pub(crate) middle: usize,
+}
+
+impl<'a> Scanner<'a> {
+    pub(crate) fn new(text: &'a str) -> Scanner<'a> {
+        Scanner { text, at: 0, flags: 0, middle: 0 }
+    }
+
+    /// The byte `ahead` places further on, or `END`.
+    #[inline]
+    fn peek(&self, ahead: usize) -> u32 {
+        match self.text.as_bytes().get(self.at.saturating_add(ahead)) {
+            Some(&byte) => byte as u32,
+            None => END,
+        }
+    }
+
+    #[inline]
+    fn pass(&mut self, bytes: usize) {
+        self.at = self.at.saturating_add(bytes);
+    }
+
+    fn set(&mut self, flag: u8) {
+        self.flags = self.flags | flag;
+    }
+
+    /// The character `ahead` places further on, and its length.
+    fn character(&self, ahead: usize) -> (u32, usize) {
+        let byte = self.peek(ahead);
+        if byte < 0x80 {
+            return (byte, 1);
+        }
+        match self.text.get(self.at.saturating_add(ahead)..) {
+            Some(rest) => match rest.chars().next() {
+                Some(c) => (c as u32, c.len_utf8()),
+                None => (END, 0),
+            },
+            None => (END, 0),
+        }
+    }
+
+    /// Whether there is a character there with which a name may begin.
+    fn has_name_start(&self, ahead: usize) -> bool {
+        if self.peek(ahead) == END {
+            return false;
+        }
+        is_name_start(self.character(ahead).0)
+    }
+
+    /// §4.3.8. At the end of the text a `\` is an escape too, that of U+FFFD.
+    fn has_escape(&self, ahead: usize) -> bool {
+        self.peek(ahead) == 0x5C && !is_newline(self.peek(ahead.saturating_add(1)))
+    }
+
+    /// §4.3.9.
+    fn starts_name(&self, ahead: usize) -> bool {
+        let next = ahead.saturating_add(1);
+        match self.peek(ahead) {
+            0x2D => self.peek(next) == 0x2D || self.has_name_start(next) || self.has_escape(next),
+            0x5C => self.has_escape(ahead),
+            _ => self.has_name_start(ahead),
+        }
+    }
+
+    /// §4.3.10.
+    fn starts_number(&self) -> bool {
+        let first = self.peek(0);
+        if is_digit(first) {
+            return true;
+        }
+        let second = self.peek(1);
+        if first == 0x2E {
+            return is_digit(second);
+        }
+        (first == 0x2B || first == 0x2D) && (is_digit(second) || (second == 0x2E && is_digit(self.peek(2))))
+    }
+
+    fn spaces(&mut self) {
+        for _ in self.at..self.text.len() {
+            if !is_space(self.peek(0)) {
+                break;
+            }
+            self.pass(1);
+        }
+    }
+
+    /// Passes over an escape, at its `\` (§4.3.7).
+    fn escape(&mut self) {
+        self.set(ESCAPED);
+        self.pass(1);
+        let mut digits: usize = 0;
+        for _ in 0..6 {
+            if !chars::is_hex(self.peek(0)) {
+                break;
+            }
+            self.pass(1);
+            digits = digits.saturating_add(1);
+        }
+        if digits > 0 {
+            if is_space(self.peek(0)) {
+                self.pass(if self.peek(0) == 0x0D && self.peek(1) == 0x0A { 2 } else { 1 });
+            }
+        } else if self.peek(0) == END {
+            self.set(CUT);
+        } else {
+            self.pass(self.character(0).1);
+        }
+    }
+
+    /// Passes over the characters of a name (§4.3.11).
+    fn name(&mut self) {
+        for _ in self.at..self.text.len() {
+            let (c, length) = self.character(0);
+            if c == END {
+                break;
+            }
+            if is_name(c) {
+                if c == 0 {
+                    self.set(ESCAPED);
+                }
+                self.pass(length);
+            } else if self.has_escape(0) {
+                self.escape();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn digits(&mut self) {
+        for _ in self.at..self.text.len() {
+            if !is_digit(self.peek(0)) {
+                break;
+            }
+            self.pass(1);
+        }
+    }
+
+    /// §4.3.3 and §4.3.12.
+    fn numeric(&mut self) -> Kind {
+        self.set(INTEGER);
+        if !is_digit(self.peek(0)) && self.peek(0) != 0x2E {
+            self.pass(1);
+        }
+        self.digits();
+        if self.peek(0) == 0x2E && is_digit(self.peek(1)) {
+            self.flags = 0;
+            self.pass(1);
+            self.digits();
+        }
+        if self.peek(0) == 0x45 || self.peek(0) == 0x65 {
+            let digit: usize = if self.peek(1) == 0x2B || self.peek(1) == 0x2D { 2 } else { 1 };
+            if is_digit(self.peek(digit)) {
+                self.flags = 0;
+                self.pass(digit);
+                self.digits();
+            }
+        }
+        self.middle = self.at;
+        if self.starts_name(0) {
+            self.name();
+            return Kind::Dimension;
+        }
+        if self.peek(0) == 0x25 {
+            self.pass(1);
+            return Kind::Percentage;
+        }
+        Kind::Number
+    }
+
+    /// §4.3.5, at the first quote.
+    fn string(&mut self, quote: u32) -> Kind {
+        self.pass(1);
+        for _ in self.at..self.text.len() {
+            let c = self.peek(0);
+            if c == END {
+                break;
+            }
+            if c == quote {
+                self.pass(1);
+                return Kind::String;
+            }
+            if is_newline(c) {
+                return Kind::BadString;
+            }
+            if c != 0x5C {
+                if c == 0 {
+                    self.set(ESCAPED);
+                }
+                self.pass(1);
+            } else if is_newline(self.peek(1)) {
+                self.set(ESCAPED);
+                self.pass(if self.peek(1) == 0x0D && self.peek(2) == 0x0A { 3 } else { 2 });
+            } else {
+                self.escape();
+            }
+        }
+        self.set(UNFINISHED);
+        Kind::String
+    }
+
+    /// §4.3.4.
+    fn name_like(&mut self) -> Kind {
+        let from = self.at;
+        self.name();
+        if self.peek(0) != 0x28 {
+            return Kind::Ident;
+        }
+        let name = self.text.get(from..self.at).unwrap_or("");
+        let is_url = if self.flags & ESCAPED != 0 {
+            chars::unescape(name, chars::Source::Name).as_str().eq_ignore_ascii_case("url")
+        } else {
+            name.eq_ignore_ascii_case("url")
+        };
+        self.pass(1);
+        if !is_url {
+            return Kind::Function;
+        }
+        let after = self.at;
+        self.spaces();
+        if self.peek(0) == 0x22 || self.peek(0) == 0x27 {
+            self.at = after;
+            return Kind::Function;
+        }
+        self.url()
+    }
+
+    /// §4.3.6, at the first character of the address.
+    fn url(&mut self) -> Kind {
+        // An escape in the name `url` is none of the address.
+        self.flags = 0;
+        self.middle = self.at;
+        for _ in self.at..self.text.len() {
+            let c = self.peek(0);
+            if c == END {
+                break;
+            }
+            if is_space(c) {
+                self.spaces();
+                if self.peek(0) == END {
+                    break;
+                }
+                if self.peek(0) != 0x29 {
+                    return self.bad_url();
+                }
+            }
+            if self.peek(0) == 0x29 {
+                self.pass(1);
+                return Kind::Url;
+            }
+            if c == 0x22 || c == 0x27 || c == 0x28 || chars::is_unprintable(c) {
+                return self.bad_url();
+            }
+            if c != 0x5C {
+                if c == 0 {
+                    self.set(ESCAPED);
+                }
+                self.pass(1);
+            } else if self.has_escape(0) {
+                self.escape();
+            } else {
+                return self.bad_url();
+            }
+        }
+        self.set(UNFINISHED);
+        Kind::Url
+    }
+
+    /// §4.3.14.
+    fn bad_url(&mut self) -> Kind {
+        for _ in self.at..self.text.len() {
+            if self.peek(0) == END {
+                break;
+            }
+            if self.peek(0) == 0x29 {
+                self.pass(1);
+                return Kind::BadUrl;
+            }
+            if self.has_escape(0) {
+                self.escape();
+            } else {
+                self.pass(1);
+            }
+        }
+        self.set(UNFINISHED);
+        Kind::BadUrl
+    }
+
+    /// Passes over the comments that are next (§4.3.2). It gives the place of one that has no end.
+    pub(crate) fn comments(&mut self) -> Option<usize> {
+        for _ in self.at..self.text.len() {
+            if self.peek(0) != 0x2F || self.peek(1) != 0x2A {
+                return None;
+            }
+            let from = self.at;
+            let mut is_closed = false;
+            self.pass(2);
+            for _ in self.at..self.text.len() {
+                if self.peek(0) == 0x2A && self.peek(1) == 0x2F {
+                    self.pass(2);
+                    is_closed = true;
+                    break;
+                }
+                self.pass(1);
+            }
+            if !is_closed {
+                self.at = self.text.len();
+                return Some(from);
+            }
+        }
+        None
+    }
+
+    /// Passes over one token, which is not a comment (§4.3.1).
+    pub(crate) fn token(&mut self) -> Kind {
+        self.flags = 0;
+        self.middle = 0;
+        let c = self.peek(0);
+        if is_space(c) {
+            self.spaces();
+            return Kind::Whitespace;
+        }
+        if self.starts_number() {
+            return self.numeric();
+        }
+        if c == 0x2D && self.peek(1) == 0x2D && self.peek(2) == 0x3E {
+            self.pass(3);
+            return Kind::Cdc;
+        }
+        if self.starts_name(0) {
+            return self.name_like();
+        }
+        if c == 0x22 || c == 0x27 {
+            return self.string(c);
+        }
+        if c == 0x23 && self.peek(1) != END && (is_name(self.character(1).0) || self.has_escape(1)) {
+            if self.starts_name(1) {
+                self.set(ID);
+            }
+            self.pass(1);
+            self.name();
+            return Kind::Hash;
+        }
+        if c == 0x40 && self.starts_name(1) {
+            self.pass(1);
+            self.name();
+            return Kind::AtKeyword;
+        }
+        if c == 0x3C && self.peek(1) == 0x21 && self.peek(2) == 0x2D && self.peek(3) == 0x2D {
+            self.pass(4);
+            return Kind::Cdo;
+        }
+        self.pass(self.character(0).1);
+        match c {
+            0x28 => Kind::OpenParen,
+            0x29 => Kind::CloseParen,
+            0x5B => Kind::OpenSquare,
+            0x5D => Kind::CloseSquare,
+            0x7B => Kind::OpenCurly,
+            0x7D => Kind::CloseCurly,
+            0x2C => Kind::Comma,
+            0x3A => Kind::Colon,
+            0x3B => Kind::Semicolon,
+            _ => Kind::Delim,
+        }
+    }
+}

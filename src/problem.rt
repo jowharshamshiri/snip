@@ -1,0 +1,160 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What is wrong with a text, for a person who mends it.
+
+use crate::css::{Css, Kind, NONE, closes, opens};
+use crate::scan::{CUT, UNFINISHED};
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// What can be wrong. The first eight are in the tokens and blocks, and `Css::problems` gives them. The others are found on the way over
+/// rules and declarations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProblemKind {
+    /// A comment without `*/`. It holds all that follows it.
+    UnclosedComment,
+    /// A string without its second quote, at the end of the text.
+    UnclosedString,
+    /// A string that ends with its line.
+    BrokenString,
+    /// `url(` without `)`.
+    UnclosedUrl,
+    /// An address without quotes that has a quote, a `(`, white space or a control character in it.
+    BadUrl,
+    /// A `\` before the end of a line or of the text, where it is no escape or half of one.
+    BadEscape,
+    /// A function or block that nothing closes. It holds all that follows it.
+    UnclosedBlock,
+    /// A `)`, `]` or `}` that closes nothing.
+    UnopenedBlock,
+    /// What could only be a rule has no `{}` block.
+    MissingBlock,
+    /// Among declarations, what is neither one nor a rule.
+    NotADeclaration,
+    /// A rule whose selector reads as a custom property, as in `--a:hover {}`.
+    RuleLikeCustomProperty,
+    /// A rule, a declaration or a value was wanted, and there is nothing.
+    Empty,
+    /// There is more than the one thing that was wanted.
+    Extra,
+}
+
+/// Something that is wrong, and where. It holds nothing of the text, which may be secret or break a log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Problem {
+    kind: ProblemKind,
+    start: usize,
+    end: usize,
+}
+
+impl Problem {
+    pub(crate) fn new(kind: ProblemKind, range: (usize, usize)) -> Problem {
+        Problem { kind, start: range.0, end: range.1 }
+    }
+
+    pub fn kind(self) -> ProblemKind {
+        self.kind
+    }
+
+    /// The byte of `Css::text` where it begins. `Lines` gives its line and column.
+    pub fn at(self) -> usize {
+        self.start
+    }
+
+    /// The bytes that it is about: the token, or all that was left out. For an unclosed block that is its opening token.
+    pub fn range(self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+}
+
+impl Display for Problem {
+    // It writes some text, whatever the problem, so writing it into a string never fails.
+    ghost shows = { λ _. Some specs.any_text };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(text_of(*self))
+    }
+}
+
+fn text_of(problem: Problem) -> &'static str {
+    match problem.kind {
+        ProblemKind::UnclosedComment => "a comment that nothing ends",
+        ProblemKind::UnclosedString => "a string without its second quote",
+        ProblemKind::BrokenString => "a string that goes on past the end of its line",
+        ProblemKind::UnclosedUrl => "an address without its )",
+        ProblemKind::BadUrl => "an address with a character that needs quotes around it",
+        ProblemKind::BadEscape => "a \\ with nothing after it to escape",
+        ProblemKind::UnclosedBlock => "a bracket that nothing closes",
+        ProblemKind::UnopenedBlock => "a closing bracket too many",
+        ProblemKind::MissingBlock => "a rule without a {} block",
+        ProblemKind::NotADeclaration => "neither a declaration nor a rule",
+        ProblemKind::RuleLikeCustomProperty => "a rule that begins as a custom property does",
+        ProblemKind::Empty => "there is nothing here",
+        ProblemKind::Extra => "there is more after the end",
+    }
+}
+
+impl Error for Problem {}
+
+/// The problems of the tokens and blocks of a text, in order.
+#[derive(Clone, Copy)]
+pub struct Problems<'c> {
+    css: &'c Css,
+    at: u32,
+    end: u32,
+}
+
+impl<'c> Problems<'c> {
+    pub(crate) fn new(css: &'c Css) -> Problems<'c>
+        ensures ends { specs.span result.at result.end < specs.endless }
+    {
+        // One more than there are tokens, for a comment behind the last.
+        Problems { css, at: 0, end: css.count().saturating_add(1) }
+    }
+
+    fn at_token(self, index: u32) -> Option<Problem> {
+        let Some(&record) = self.css.records.get(index as usize) else {
+            let start = self.css.comment?;
+            return Some(Problem::new(ProblemKind::UnclosedComment, (start, self.css.text.len())));
+        };
+        let is_unfinished = record.flags & UNFINISHED != 0;
+        let kind = match record.kind {
+            Kind::BadString => ProblemKind::BrokenString,
+            Kind::BadUrl => ProblemKind::BadUrl,
+            Kind::String if is_unfinished => ProblemKind::UnclosedString,
+            Kind::Url if is_unfinished => ProblemKind::UnclosedUrl,
+            Kind::Delim if self.css.piece(index) == "\\" => ProblemKind::BadEscape,
+            _ => {
+                if record.flags & CUT != 0 {
+                    ProblemKind::BadEscape
+                } else if record.middle == NONE && opens(record.kind) {
+                    ProblemKind::UnclosedBlock
+                } else if record.middle == NONE && closes(record.kind) {
+                    ProblemKind::UnopenedBlock
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(Problem::new(kind, (record.start as usize, record.end as usize)))
+    }
+}
+
+impl<'c> Iterator for Problems<'c> {
+    type Item = Problem;
+
+    ghost next_gives = { specs.Lifted specs.Gives_problem };
+    ghost remaining = { specs.problems_left };
+
+    fn next(&mut self) -> Option<Problem> {
+        while self.at < self.end {
+            let index = self.at;
+            self.at += 1;
+            if let Some(problem) = self.at_token(index) {
+                return Some(problem);
+            }
+        }
+        None
+    }
+}

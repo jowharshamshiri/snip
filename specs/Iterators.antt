@@ -1,0 +1,61 @@
+-- Copyright 2026 The snip contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- That the iterators end: each thing that one gives leaves less to look at.
+
+pub from Rattle.core.specs.Traits.Iterator use Lifted
+pub from Rattle.core.specs.Traits.Iterator.Ending use endless
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.snip.types use css-Parts, css-Tokens, items-Items, problem-Problems
+from RattleGenerated.Prelude use None, Option, Some, ℕ, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+
+-- How many there are from one index to another.
+abbrev pub span : (at end : ℕ) → ℕ
+span at end = end - at
+
+abbrev pub Goes_on : {A : Type 0} → (at end : ℕ) → Option A → (next next_end : ℕ) → Type 0
+Goes_on _ _ None _ _ = ⊤
+Goes_on at end (Some _) next next_end = span next next_end < span at end
+
+abbrev pub Gives_token : {A : Type 0} → css-Tokens → Option A → css-Tokens → Type 0
+Gives_token before it after = Goes_on before.at before.end it after.at after.end
+
+abbrev pub tokens_left {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_token {A = A}))
+tokens_left = record {
+  at_most = λ it. span it.at it.end;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}
+
+abbrev pub Gives_part : {A : Type 0} → css-Parts → Option A → css-Parts → Type 0
+Gives_part before it after = Goes_on before.at before.end it after.at after.end
+
+abbrev pub parts_left {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_part {A = A}))
+parts_left = record {
+  at_most = λ it. span it.at it.end;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}
+
+abbrev pub Gives_problem : {A : Type 0} → problem-Problems → Option A → problem-Problems → Type 0
+Gives_problem before it after = Goes_on before.at before.end it after.at after.end
+
+abbrev pub problems_left {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_problem {A = A}))
+problems_left = record {
+  at_most = λ it. span it.at it.end;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}
+
+-- How much a walk over rules and declarations has left. Three for each token, and up to two for the tries that the next one is still good
+-- for: a declaration, and a rule once that was refused. Each item leaves less, and `not_valid` never more.
+abbrev pub items_left : items-Items → ℕ
+items_left it = 3 * span it.at it.end + it.state
+
+abbrev pub Gives_item : {A : Type 0} → items-Items → Option A → items-Items → Type 0
+Gives_item _ None _ = ⊤
+Gives_item before (Some _) after = items_left after < items_left before
+
+abbrev pub items_remain {ℓ} : {A : Type 0} → Remaining (Lifted {ℓ} (Gives_item {A = A}))
+items_remain = record {
+  at_most = items_left;
+  shrinks = λ before x after step _. let it = step.lower in grind auto;
+}

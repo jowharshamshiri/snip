@@ -1,0 +1,17 @@
+-- Copyright 2026 The snip contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of a search leaves fewer tokens to look at.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.snip.crate.given use problem-impl-Iterator-for-Problems-c-next-given
+from Rattle.snip.specs use span
+from RattleGenerated.Prelude use length, ⊤, ◌≤◌
+
+abbrev pub problem-impl-Iterator-for-Problems-c-next {𝓁} : problem-impl-Iterator-for-Problems-c-next-given {𝓁, _}
+problem-impl-Iterator-for-Problems-c-next = record {
+  loop-self = λ now. span now.self.old.at now.self.old.end ≤ span now.args.self.old.at now.args.self.old.end;
+  loop-self-measure = λ now. span now.self.at now.self.end;
+}

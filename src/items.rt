@@ -1,0 +1,421 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The walk over rules and declarations (CSS Syntax 3 §5.5). Nothing is read ahead: each step reads one of them.
+
+use crate::css::{Css, Kind, Token, Values};
+use crate::problem::{Problem, ProblemKind};
+use std::borrow::Cow;
+
+/// Where the walk is, which decides what may be there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// The top of a style sheet: rules.
+    Sheet,
+    /// A block: declarations and rules.
+    Block,
+    /// A list of declarations alone.
+    List,
+}
+
+/// One thing that a walk finds.
+#[derive(Clone, Copy)]
+pub enum Item<'c> {
+    Rule(Rule<'c>),
+    Declaration(Declaration<'c>),
+    /// Text that is left out, as the standard has it, and why.
+    Dropped(Problem),
+}
+
+/// A rule: one with an `@`, or one with a selector or the like before its block. A copy costs nothing.
+#[derive(Clone, Copy)]
+pub struct Rule<'c> {
+    css: &'c Css,
+    start: u32,
+    is_at: bool,
+    /// Where its prelude ends, and with it a rule that has no block.
+    middle: u32,
+    has_block: bool,
+}
+
+impl<'c> Rule<'c> {
+    /// The name of a rule with an `@`, without it.
+    pub fn at_name(self) -> Option<Cow<'c, str>> {
+        if self.is_at { Some(self.css.token(self.start).value()) } else { None }
+    }
+
+    /// Whether it is the rule `@name`, in capitals or not.
+    pub fn is_at(self, name: &str) -> bool {
+        self.is_at && self.css.token(self.start).has_value(name)
+    }
+
+    /// What is before its block or semicolon, without the `@` and the name, and with white space as it is.
+    pub fn prelude(self) -> Values<'c> {
+        Values { css: self.css, start: if self.is_at { self.start.saturating_add(1) } else { self.start }, end: self.middle }
+    }
+
+    /// What is in its `{}`. Only a rule with an `@` can be without.
+    pub fn block(self) -> Option<Values<'c>> {
+        if self.has_block { self.css.token(self.middle).block() } else { None }
+    }
+
+    /// The bytes of `Css::text` from its first to the end of its block, or to its semicolon, which is not one of them.
+    pub fn range(self) -> (usize, usize) {
+        self.css.range(self.start, if self.has_block { self.css.after(self.middle) } else { self.middle })
+    }
+}
+
+/// A declaration. A copy costs nothing.
+#[derive(Clone, Copy)]
+pub struct Declaration<'c> {
+    css: &'c Css,
+    start: u32,
+    value: Values<'c>,
+    is_important: bool,
+    /// Where its text ends, `!important` counted.
+    end: u32,
+}
+
+impl<'c> Declaration<'c> {
+    /// The name of its property, as it was written. Those of CSS itself are the same in capitals; those of custom properties are not.
+    pub fn name(self) -> Cow<'c, str> {
+        self.css.token(self.start).value()
+    }
+
+    /// Whether its property is `name`, in capitals or not.
+    pub fn is(self, name: &str) -> bool {
+        self.css.token(self.start).has_value(name)
+    }
+
+    /// Its value, without white space at its ends and without `!important`. It may be empty, and hold what no property takes: see
+    /// `Values::is_declaration_value`.
+    pub fn value(self) -> Values<'c> {
+        self.value
+    }
+
+    pub fn is_important(self) -> bool {
+        self.is_important
+    }
+
+    /// Whether its property is a custom one, which begins with `--`.
+    pub fn is_custom(self) -> bool {
+        is_custom(self.css, self.start)
+    }
+
+    /// The bytes of `Css::text` from its name to the end of its value or of `!important`.
+    pub fn range(self) -> (usize, usize) {
+        self.css.range(self.start, self.end)
+    }
+}
+
+fn is_custom(css: &Css, index: u32) -> bool {
+    css.kind(index) == Kind::Ident && css.token(index).value().as_ref().starts_with("--")
+}
+
+/// Whether the tokens from `start` to `end` begin with the name of a custom property and a colon.
+fn begins_custom(css: &Css, start: u32, end: u32) -> bool {
+    let name = css.skip_space(start, end);
+    if name >= end || !is_custom(css, name) {
+        return false;
+    }
+    let colon = css.skip_space(name.saturating_add(1), end);
+    colon < end && css.kind(colon) == Kind::Colon
+}
+
+/// The index of the next `;` from `at` on, or of a `}` if `nested`, or `end`. It does not look into blocks.
+fn stop_from(css: &Css, from: u32, end: u32, nested: bool) -> u32 {
+    let mut at = from;
+    for _ in from..end {
+        if at >= end {
+            break;
+        }
+        let kind = css.kind(at);
+        if kind == Kind::Semicolon || (nested && kind == Kind::CloseCurly) {
+            return at;
+        }
+        at = css.after(at);
+    }
+    end
+}
+
+/// A component value: its first token and the index after it.
+#[derive(Clone, Copy)]
+struct Passed {
+    start: u32,
+    end: u32,
+}
+
+/// The declaration at `start` and the index after its value (§5.5.6). None where there is none, which is known as soon as it is
+/// certain: at a `{}` beside something else, for example, and not only at the next semicolon.
+fn declaration<'c>(css: &'c Css, start: u32, end: u32, nested: bool) -> Option<(Declaration<'c>, u32)> {
+    if start >= end || css.kind(start) != Kind::Ident {
+        return None;
+    }
+    let colon = css.skip_space(start.saturating_add(1), end);
+    if colon >= end || css.kind(colon) != Kind::Colon {
+        return None;
+    }
+    let custom = is_custom(css, start);
+    let first = css.skip_space(colon.saturating_add(1), end);
+    // The last three values that are no white space, the last of all first.
+    let nothing = Passed { start: first, end: first };
+    let mut last = nothing;
+    let mut second = nothing;
+    let mut third = nothing;
+    let mut has_other = false;
+    // After a `{}`: 1, after the `!` that may follow it: 2, after `important`: 3.
+    let mut after_block: u32 = 0;
+    let mut at = first;
+    for _ in first..end {
+        if at >= end {
+            break;
+        }
+        let kind = css.kind(at);
+        if kind == Kind::Semicolon || (nested && kind == Kind::CloseCurly) {
+            break;
+        }
+        let after = css.after(at);
+        if kind != Kind::Whitespace {
+            if !custom {
+                if after_block == 1 && css.has_delim(at, "!") {
+                    after_block = 2;
+                } else if after_block == 2 && css.token(at).is_ident("important") {
+                    after_block = 3;
+                } else if after_block > 0 || (kind == Kind::OpenCurly && has_other) {
+                    return None;
+                } else if kind == Kind::OpenCurly {
+                    after_block = 1;
+                } else {
+                    has_other = true;
+                }
+            }
+            third = second;
+            second = last;
+            last = Passed { start: at, end: after };
+        }
+        at = after;
+    }
+    if after_block == 2 {
+        return None;
+    }
+    let is_important = css.has_delim(second.start, "!") && second.end > second.start && css.token(last.start).is_ident("important");
+    let value = Values { css, start: first, end: if is_important { third.end } else { last.end } };
+    let stop = if at > end { end } else { at };
+    Some((Declaration { css, start, value, is_important, end: if last.end > first { last.end } else { colon.saturating_add(1) } }, stop))
+}
+
+/// The rule at `start`, which is an at-keyword, and the index after it (§5.5.2).
+fn at_rule<'c>(css: &'c Css, start: u32, end: u32, nested: bool) -> (Rule<'c>, u32) {
+    let mut at = start.saturating_add(1);
+    for _ in start..end {
+        if at >= end {
+            break;
+        }
+        let kind = css.kind(at);
+        if kind == Kind::OpenCurly {
+            return (Rule { css, start, is_at: true, middle: at, has_block: true }, css.after(at));
+        }
+        if kind == Kind::Semicolon || (nested && kind == Kind::CloseCurly) {
+            return (Rule { css, start, is_at: true, middle: at, has_block: false }, if kind == Kind::Semicolon { at.saturating_add(1) } else { at });
+        }
+        at = css.after(at);
+    }
+    (Rule { css, start, is_at: true, middle: end, has_block: false }, end)
+}
+
+/// The rule at `start`, which has no `@`, and the index after it (§5.5.3), or why there is none.
+fn plain_rule<'c>(css: &'c Css, start: u32, end: u32, nested: bool) -> (Result<Rule<'c>, ProblemKind>, u32) {
+    let mut at = start;
+    for _ in start..end {
+        if at >= end {
+            break;
+        }
+        let kind = css.kind(at);
+        if kind == Kind::OpenCurly {
+            let after = css.after(at);
+            if begins_custom(css, start, at) {
+                return (Err(ProblemKind::RuleLikeCustomProperty), if nested { stop_from(css, at, end, true) } else { after });
+            }
+            return (Ok(Rule { css, start, is_at: false, middle: at, has_block: true }), after);
+        }
+        if nested && (kind == Kind::Semicolon || kind == Kind::CloseCurly) {
+            return (Err(ProblemKind::NotADeclaration), at);
+        }
+        at = css.after(at);
+    }
+    (Err(if nested { ProblemKind::NotADeclaration } else { ProblemKind::MissingBlock }), end)
+}
+
+pub(crate) fn one_rule(css: &Css) -> Result<Rule<'_>, Problem> {
+    let end = css.count();
+    let start = css.skip_space(0, end);
+    if start >= end {
+        return Err(Problem::new(ProblemKind::Empty, css.range(start, end)));
+    }
+    let (rule, after) = if css.kind(start) == Kind::AtKeyword {
+        let (rule, after) = at_rule(css, start, end, false);
+        (Ok(rule), after)
+    } else {
+        plain_rule(css, start, end, false)
+    };
+    match rule {
+        Ok(rule) => {
+            ended(css, after)?;
+            Ok(rule)
+        }
+        Err(kind) => Err(Problem::new(kind, css.range(start, after))),
+    }
+}
+
+pub(crate) fn one_declaration(css: &Css) -> Result<Declaration<'_>, Problem> {
+    let end = css.count();
+    let start = css.skip_space(0, end);
+    if start >= end {
+        return Err(Problem::new(ProblemKind::Empty, css.range(start, end)));
+    }
+    let Some((found, after)) = declaration(css, start, end, false) else {
+        return Err(Problem::new(ProblemKind::NotADeclaration, css.range(start, stop_from(css, start, end, false))));
+    };
+    ended(css, after)?;
+    Ok(found)
+}
+
+pub(crate) fn one_value(css: &Css) -> Result<Token<'_>, Problem> {
+    let end = css.count();
+    let start = css.skip_space(0, end);
+    if start >= end {
+        return Err(Problem::new(ProblemKind::Empty, css.range(start, end)));
+    }
+    ended(css, css.after(start))?;
+    Ok(css.token(start))
+}
+
+/// That there is nothing but white space from `after` on.
+fn ended(css: &Css, after: u32) -> Result<(), Problem> {
+    let end = css.count();
+    let more = css.skip_space(after, end);
+    if more < end { Err(Problem::new(ProblemKind::Extra, css.range(more, end))) } else { Ok(()) }
+}
+
+/// How many tries a place is still good for: a declaration, and after `not_valid` a rule.
+const FRESH: u32 = 2;
+/// The declaration at `at` was given, and nobody has refused it.
+const GIVEN: u32 = 1;
+/// It was refused.
+const REFUSED: u32 = 0;
+
+/// Rules and declarations in the order of the text, found one after another as they are asked for.
+#[derive(Clone, Copy)]
+pub struct Items<'c> {
+    css: &'c Css,
+    /// The next token to read, or after a declaration the first of it.
+    at: u32,
+    end: u32,
+    place: Place,
+    state: u32,
+    /// The index after the declaration that was given.
+    after: u32,
+}
+
+impl<'c> Items<'c> {
+    pub(crate) fn new(css: &'c Css, at: u32, end: u32, place: Place) -> Items<'c>
+        ensures ends { specs.items_left result < specs.endless }
+    {
+        Items { css, at, end, place, state: FRESH, after: 0 }
+    }
+
+    /// Says that the declaration that `next` just gave is not valid where it is, since its property is not known or does not take its value.
+    /// The next thing given is then what the standard reads there instead: `a:{}` is a rule once somebody says that no property `a` takes a
+    /// block. If the text there is no rule either, that is `Item::Dropped`.
+    ///
+    /// Before the first item, after one that is no declaration, and a second time it does nothing. A walk comes to its end however often
+    /// this is called. `Css::declarations` has no rules, so there it does nothing at all.
+    pub fn not_valid(&mut self)
+        ensures no_more { specs.items_left self.new ≤ specs.items_left self.old }
+    {
+        if self.state == GIVEN && self.place == Place::Block {
+            self.state = REFUSED;
+        }
+    }
+
+    /// Whether the token `index` is one to pass over between two items.
+    fn is_between(self, index: u32) -> bool {
+        match self.css.kind(index) {
+            Kind::Whitespace => true,
+            Kind::Semicolon => self.place != Place::Sheet,
+            Kind::Cdo | Kind::Cdc => self.place == Place::Sheet,
+            _ => false,
+        }
+    }
+
+    /// The first token from `from` on that begins an item, or the end.
+    fn next_from(self, from: u32) -> u32
+        ensures { from ≤ result }
+    {
+        for at in from..self.end {
+            if !self.is_between(at) {
+                return at;
+            }
+        }
+        if from > self.end { from } else { self.end }
+    }
+
+    /// What is at `at`, where there is something, the index after it, and whether it is a declaration.
+    fn read(self, at: u32) -> (Item<'c>, u32, bool) {
+        let css = self.css;
+        let nested = self.place == Place::Block;
+        if css.kind(at) == Kind::AtKeyword {
+            let (rule, after) = at_rule(css, at, self.end, nested);
+            if self.place == Place::List {
+                return (Item::Dropped(Problem::new(ProblemKind::NotADeclaration, css.range(at, after))), after, false);
+            }
+            return (Item::Rule(rule), after, false);
+        }
+        if self.place != Place::Sheet && self.state != REFUSED {
+            if let Some((found, after)) = declaration(css, at, self.end, nested) {
+                return (Item::Declaration(found), after, true);
+            }
+        }
+        if self.place == Place::List {
+            let after = stop_from(css, at, self.end, false);
+            return (Item::Dropped(Problem::new(ProblemKind::NotADeclaration, css.range(at, after))), after, false);
+        }
+        let (rule, after) = plain_rule(css, at, self.end, nested);
+        match rule {
+            Ok(rule) => (Item::Rule(rule), after, false),
+            Err(kind) => (Item::Dropped(Problem::new(kind, css.range(at, after))), after, false),
+        }
+    }
+}
+
+impl<'c> Iterator for Items<'c> {
+    type Item = Item<'c>;
+
+    ghost next_gives = { specs.Lifted specs.Gives_item };
+    ghost remaining = { specs.items_remain };
+
+    fn next(&mut self) -> Option<Item<'c>> {
+        if self.at >= self.end {
+            return None;
+        }
+        if self.state == GIVEN {
+            self.at = if self.after > self.at { self.after } else { self.at + 1 };
+            self.state = FRESH;
+        }
+        self.at = self.next_from(self.at);
+        // A `}` ends the contents of a block. It can be here only in a text that is not itself a block.
+        if self.at >= self.end || (self.place == Place::Block && self.css.kind(self.at) == Kind::CloseCurly) {
+            self.at = self.end;
+            return None;
+        }
+        let (item, after, is_declaration) = self.read(self.at);
+        if is_declaration && self.state == FRESH {
+            self.state = GIVEN;
+            self.after = after;
+        } else {
+            self.at = if after > self.at { after } else { self.at + 1 };
+            self.state = FRESH;
+        }
+        Some(item)
+    }
+}

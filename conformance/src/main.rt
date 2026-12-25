@@ -1,0 +1,527 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs snip on the cases of css-parsing-tests and of web-platform-tests that are in this folder, and times it on texts that make work grow.
+
+#![dialect(Rust)]
+
+mod json;
+
+use json::{Json, text};
+use snip::{Css, Item, Items, Kind, Lines, Problem, ProblemKind, Token, Values, Writer, charset, nth, unicode_ranges};
+use std::process::ExitCode;
+use std::time::Instant;
+
+fn list(items: Vec<Json>) -> Json {
+    Json::List(items)
+}
+
+/// Whether the text ends in the middle of `token`, a string or an address.
+fn is_cut(css: &Css, token: Token<'_>, kind: ProblemKind) -> bool {
+    token.end() == css.text().len() && css.problems().any(|problem| problem.kind() == kind && problem.at() == token.start())
+}
+
+/// Component values as css-parsing-tests writes them.
+fn values_of(css: &Css, values: Values<'_>) -> Vec<Json> {
+    let mut out = Vec::new();
+    for token in values.iter() {
+        let value = Json::Text(token.value().into_owned());
+        let number = |name: &str| {
+            let number = token.number().expect("a number");
+            vec![text(name), text(number.text()), Json::Number(number.value()), text(if number.is_integer() { "integer" } else { "number" })]
+        };
+        let block = |first: Vec<Json>| {
+            let mut items = first;
+            items.extend(values_of(css, token.block().expect("a block")));
+            list(items)
+        };
+        match token.kind() {
+            Kind::Ident => out.push(list(vec![text("ident"), value])),
+            Kind::AtKeyword => out.push(list(vec![text("at-keyword"), value])),
+            Kind::Hash => out.push(list(vec![text("hash"), value, text(if token.is_id() { "id" } else { "unrestricted" })])),
+            Kind::String => {
+                out.push(list(vec![text("string"), value]));
+                if is_cut(css, token, ProblemKind::UnclosedString) {
+                    out.push(error("eof-in-string"));
+                }
+            }
+            Kind::Url => {
+                out.push(list(vec![text("url"), value]));
+                if is_cut(css, token, ProblemKind::UnclosedUrl) {
+                    out.push(error("eof-in-url"));
+                }
+            }
+            Kind::BadString => out.push(error("bad-string")),
+            Kind::BadUrl => out.push(error("bad-url")),
+            Kind::Delim => out.push(value),
+            Kind::Number => out.push(list(number("number"))),
+            Kind::Percentage => out.push(list(number("percentage"))),
+            Kind::Dimension => {
+                let mut items = number("dimension");
+                items.push(value);
+                out.push(list(items));
+            }
+            Kind::Whitespace => out.push(text(" ")),
+            Kind::CloseCurly | Kind::CloseSquare | Kind::CloseParen => out.push(error(token.text())),
+            Kind::OpenCurly => out.push(block(vec![text("{}")])),
+            Kind::OpenSquare => out.push(block(vec![text("[]")])),
+            Kind::OpenParen => out.push(block(vec![text("()")])),
+            Kind::Function => out.push(block(vec![text("function"), value])),
+            _ => out.push(text(token.text())),
+        }
+    }
+    out
+}
+
+fn error(name: &str) -> Json {
+    list(vec![text("error"), text(name)])
+}
+
+fn item_of(css: &Css, item: Item<'_>) -> Json {
+    match item {
+        Item::Rule(rule) => {
+            let block = match rule.block() {
+                Some(block) => list(values_of(css, block)),
+                None => Json::Null,
+            };
+            let prelude = list(values_of(css, rule.prelude()));
+            match rule.at_name() {
+                Some(name) => list(vec![text("at-rule"), Json::Text(name.into_owned()), prelude, block]),
+                None => list(vec![text("qualified rule"), prelude, block]),
+            }
+        }
+        Item::Declaration(declaration) => list(vec![
+            text("declaration"),
+            Json::Text(declaration.name().into_owned()),
+            list(values_of(css, declaration.value())),
+            Json::Bool(declaration.is_important()),
+        ]),
+        Item::Dropped(_) => error("invalid"),
+    }
+}
+
+fn items_of(css: &Css, items: Items<'_>) -> Json {
+    list(items.map(|item| item_of(css, item)).collect())
+}
+
+fn problem_of(problem: Problem) -> Json {
+    error(match problem.kind() {
+        ProblemKind::Empty => "empty",
+        ProblemKind::Extra => "extra-input",
+        _ => "invalid",
+    })
+}
+
+/// What snip makes of `input` as `kind`, the name of a file of css-parsing-tests.
+fn result(kind: &str, input: &str) -> Json {
+    let css = Css::new(input).expect("a short text");
+    match kind {
+        "component_value_list" => list(values_of(&css, css.values())),
+        "one_component_value" => match css.value() {
+            Ok(token) => values_of(&css, token.whole()).remove(0),
+            Err(problem) => problem_of(problem),
+        },
+        "declaration_list" => items_of(&css, css.declarations()),
+        "blocks_contents" => items_of(&css, css.contents()),
+        "one_declaration" => match css.declaration() {
+            Ok(declaration) => item_of(&css, Item::Declaration(declaration)),
+            Err(problem) => problem_of(problem),
+        },
+        "one_rule" => match css.rule() {
+            Ok(rule) => item_of(&css, Item::Rule(rule)),
+            Err(problem) => problem_of(problem),
+        },
+        "rule_list" | "stylesheet" => items_of(&css, css.rules()),
+        _ => panic!("no such kind"),
+    }
+}
+
+/// A result as it is compared: the white space at the ends of a declaration's value is left out, which the draft that the cases were
+/// written for kept, and `^=` and the like, which were one token before that, are two characters.
+fn trimmed(json: &Json) -> Json {
+    let Json::List(items) = json else { return json.clone() };
+    let mut out: Vec<Json> = Vec::new();
+    for item in items {
+        match item.as_text() {
+            Some(pair) if ["~=", "|=", "^=", "$=", "*=", "||"].contains(&pair) => out.extend(pair.chars().map(|c| Json::Text(c.to_string()))),
+            _ => out.push(trimmed(item)),
+        }
+    }
+    if out.len() == 4 && out[0] == text("declaration") {
+        if let Json::List(value) = &mut out[2] {
+            while value.first() == Some(&text(" ")) {
+                value.remove(0);
+            }
+            while value.last() == Some(&text(" ")) {
+                value.pop();
+            }
+        }
+    }
+    list(out)
+}
+
+fn has_unicode_range(json: &Json) -> bool {
+    json.list().first() == Some(&text("unicode-range")) || json.list().iter().any(has_unicode_range)
+}
+
+/// The cases for which the draft of CSS Syntax that snip follows gives another result than the one of 2021 that they were written for.
+const MOVED: [(&str, &str, &str); 8] = [
+    // U+0080 and U+0081 are no longer in names.
+    ("component_value_list", "\\- red0 -red --red -\\-red\\ blue 0red -0red \u{0}red _Red .red r\u{ea}d r\\\u{ea}d \u{7f}\u{80}\u{81}",
+        "[[\"ident\", \"-\"], \" \", [\"ident\", \"red0\"], \" \", [\"ident\", \"-red\"], \" \", [\"ident\", \"--red\"], \" \", [\"ident\", \"--red blue\"], \" \", [\"dimension\", \"0\", 0, \"integer\", \"red\"], \" \", [\"dimension\", \"-0\", 0, \"integer\", \"red\"], \" \", [\"ident\", \"\u{fffd}red\"], \" \", [\"ident\", \"_Red\"], \" \", \".\", [\"ident\", \"red\"], \" \", [\"ident\", \"r\u{ea}d\"], \" \", [\"ident\", \"r\u{ea}d\"], \" \", \"\u{7f}\", \"\u{80}\", \"\u{81}\"]"),
+    // The semicolon is no part of the value, and nothing may follow a declaration.
+    ("one_declaration", "foo:;", "[\"error\", \"extra-input\"]"),
+    ("one_declaration", "foo:;bar:;", "[\"error\", \"extra-input\"]"),
+    // A list of declarations leaves rules with an `@` out.
+    ("declaration_list", "@import 'foo.css'; a:b; @import 'bar.css'",
+        "[[\"error\", \"invalid\"], [\"declaration\", \"a\", [[\"ident\", \"b\"]], false], [\"error\", \"invalid\"]]"),
+    ("declaration_list", "@media screen { div{;}} a:b;; @media print{div{",
+        "[[\"error\", \"invalid\"], [\"declaration\", \"a\", [[\"ident\", \"b\"]], false], [\"error\", \"invalid\"]]"),
+    ("declaration_list", "@ media screen { div{;}} a:b;; @media print{div{", "[[\"error\", \"invalid\"], [\"error\", \"invalid\"]]"),
+    // Lists of rules are read as style sheets are.
+    ("rule_list", "div {} -->", "[[\"qualified rule\", [[\"ident\", \"div\"], \" \"], []]]"),
+    ("rule_list", " /* CDO/CDC are not special */ <!-- --> {", "[[\"qualified rule\", [], []]]"),
+];
+
+fn run_parsing() -> bool {
+    let mut is_right = true;
+    for kind in ["component_value_list", "one_component_value", "declaration_list", "blocks_contents", "one_declaration", "one_rule", "rule_list", "stylesheet"] {
+        let source = std::fs::read_to_string(format!("css-parsing-tests/{kind}.json")).expect(kind);
+        let cases = json::parse(&source);
+        let (mut run, mut moved, mut left) = (0, 0, 0);
+        for case in cases.list().chunks(2) {
+            let input = case[0].as_text().expect("a text");
+            if has_unicode_range(&case[1]) {
+                left += 1;
+                continue;
+            }
+            run += 1;
+            let mut wanted = trimmed(&case[1]);
+            let found = trimmed(&result(kind, input));
+            if let Some(other) = MOVED.iter().find(|m| m.0 == kind && m.1 == input) {
+                assert!(found != wanted, "{input:?} has not moved");
+                moved += 1;
+                wanted = json::parse(other.2);
+            }
+            if found != wanted {
+                is_right = false;
+                let (mut a, mut b) = (String::new(), String::new());
+                found.write(&mut a);
+                wanted.write(&mut b);
+                println!("{kind} {input:?}\n  gives {a}\n  not   {b}");
+            }
+        }
+        println!("{kind}: {run} cases, {moved} of them moved, {left} left out");
+    }
+    is_right
+}
+
+fn run_nth() -> bool {
+    let source = std::fs::read_to_string("css-parsing-tests/An+B.json").expect("An+B");
+    let cases = json::parse(&source);
+    let mut is_right = true;
+    for case in cases.list().chunks(2) {
+        let input = case[0].as_text().expect("a text");
+        let found = match nth(Css::new(input).expect("a short text").values()) {
+            Some((a, b)) => list(vec![Json::Number(a as f64), Json::Number(b as f64)]),
+            None => Json::Null,
+        };
+        if found != case[1] {
+            is_right = false;
+            println!("An+B {input:?}: {found:?}, not {:?}", case[1]);
+        }
+    }
+    println!("An+B: {} cases", cases.list().len() / 2);
+    is_right
+}
+
+/// The encoding that `label` names, of the three that the cases have.
+fn known(label: &str) -> Option<&'static str> {
+    ["utf-8", "iso-8859-2", "iso-8859-5"].into_iter().find(|name| label.trim().eq_ignore_ascii_case(name))
+}
+
+fn run_bytes() -> bool {
+    let source = std::fs::read_to_string("css-parsing-tests/stylesheet_bytes.json").expect("bytes");
+    let cases = json::parse(&source);
+    let mut is_right = true;
+    let mut whole = 0;
+    for case in cases.list().chunks(2) {
+        let bytes: Vec<u8> = case[0].field("css_bytes").and_then(|f| f.as_text()).expect("bytes").chars().map(|c| c as u32 as u8).collect();
+        let named = |name: &str| case[0].field(name).and_then(|f| f.as_text()).and_then(known);
+        let units = |high: usize| -> String {
+            let units: Vec<u16> = bytes[2..].chunks(2).map(|pair| ((pair[high] as u16) << 8) | pair[1 - high] as u16).collect();
+            String::from_utf16_lossy(&units)
+        };
+        // As README.md says to choose it.
+        let (encoding, decoded) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            ("utf-8", Some(String::from_utf8_lossy(&bytes[3..]).into_owned()))
+        } else if bytes.starts_with(&[0xFF, 0xFE]) {
+            ("utf-16le", Some(units(1)))
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            ("utf-16be", Some(units(0)))
+        } else {
+            let name = named("protocol_encoding").or(charset(&bytes).and_then(known)).or(named("environment_encoding")).unwrap_or("utf-8");
+            (name, if name == "utf-8" { Some(String::from_utf8_lossy(&bytes).into_owned()) } else { None })
+        };
+        let mut found_right = case[1].list()[1] == text(encoding);
+        if let Some(decoded) = decoded {
+            whole += 1;
+            found_right = found_right && trimmed(&result("stylesheet", &decoded)) == trimmed(&case[1].list()[0]);
+        }
+        if !found_right {
+            is_right = false;
+            println!("stylesheet_bytes {:?} is taken for {encoding}, or read otherwise", case[0]);
+        }
+    }
+    println!("stylesheet_bytes: {} cases for the encoding, {whole} of them for the rules", cases.list().len() / 2);
+    is_right
+}
+
+/// The arguments of each call of one of `names` in a page, which are strings of JavaScript.
+fn calls(page: &str, names: &[&str]) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for line in page.lines() {
+        let line = line.trim_start();
+        let Some(name) = names.iter().find(|name| line.starts_with(&format!("{name}("))) else { continue };
+        let characters: Vec<char> = line.chars().collect();
+        let mut arguments = Vec::new();
+        let mut at = name.len() + 1;
+        while characters[at] != ')' {
+            let quote = characters[at];
+            at += 1;
+            if quote != '"' && quote != '\'' {
+                continue;
+            }
+            let mut argument = String::new();
+            while characters[at] != quote {
+                if characters[at] == '\\' {
+                    at += 1;
+                }
+                argument.push(characters[at]);
+                at += 1;
+            }
+            at += 1;
+            arguments.push(argument);
+        }
+        out.push((name.to_string(), arguments));
+    }
+    out
+}
+
+fn page(name: &str) -> String {
+    std::fs::read_to_string(format!("wpt/{name}.html")).expect(name)
+}
+
+fn run_wpt() -> bool {
+    let mut is_right = true;
+    let ranges = calls(&page("urange-parsing"), &["testUrange", "testInvalidUrange"]);
+    for (name, arguments) in &ranges {
+        let found = unicode_ranges(&arguments[0]).map(|ranges| {
+            let parts: Vec<String> =
+                ranges.iter().map(|&(low, high)| if low == high { format!("U+{low:X}") } else { format!("U+{low:X}-{high:X}") }).collect();
+            parts.join(", ")
+        });
+        let wanted = if name == "testUrange" { Some(arguments[1].to_uppercase()) } else { None };
+        if found != wanted {
+            is_right = false;
+            println!("{name} {arguments:?}: {found:?}");
+        }
+    }
+    let sums = calls(&page("anb-parsing"), &["testANB"]);
+    for (_, arguments) in &sums {
+        let found = match nth(Css::new(&arguments[0]).expect("a short text").values()) {
+            None => String::from("parse error"),
+            Some((0, b)) => format!("{b}"),
+            Some((a, b)) => {
+                let a = match a { 1 => String::new(), -1 => String::from("-"), a => format!("{a}") };
+                if b == 0 { format!("{a}n") } else { format!("{a}n{b:+}") }
+            }
+        };
+        if found != arguments[1] {
+            is_right = false;
+            println!("testANB {arguments:?}: {found}");
+        }
+    }
+    let pairs = calls(&page("serialize-consecutive-tokens"), &["testTokenPairs"]);
+    for (_, arguments) in &pairs {
+        let mut writer = Writer::new();
+        for part in arguments {
+            writer.push_text(part).expect("a short text");
+        }
+        if writer.finish() != arguments.join("/**/") {
+            is_right = false;
+            println!("testTokenPairs {arguments:?} has no comment");
+        }
+    }
+    println!("urange-parsing: {} cases, anb-parsing: {}, serialize-consecutive-tokens: {}", ranges.len(), sums.len(), pairs.len());
+    is_right
+}
+
+/// A text of about `n` bytes that makes the reader, the walk or the caller's usual questions work hard.
+fn hard(name: &str, n: usize) -> String {
+    let again = |part: &str| part.repeat(n / part.len());
+    match name {
+        "rules" => again("a{color:red;margin:0 auto}\n"),
+        "rules in @media" => format!("@media all{{{}}}", again("a:hover{color:red;margin:0 auto}\n")),
+        "empty rules in @media" => format!("@media all{{{}}}", again("a{}")),
+        "custom properties in @media" => format!("@media all{{{}}}", again("--a:b{}")),
+        "a:b{ in each other" => again("a:b{"),
+        "a:{ in each other" => again("a:{"),
+        "a{ in each other" => again("a{"),
+        "--a:{ in each other" => again("--a:{"),
+        "@a{ in each other" => again("@a{"),
+        "( in each other" => format!("a{{b:{}", again("(")),
+        "f( in each other" => format!("a{{b:{}", again("f(")),
+        "blocks with a broken string" => format!("{}'\n", again("a:{")),
+        ")" => again(")"),
+        ";" => again(";"),
+        "," => format!("a{{b:{}}}", again(",")),
+        "names" => again("a "),
+        "comments" => again(" /**/"),
+        "a comment without an end" => format!("/*{}", again("/*")),
+        "a string without an end" => format!("a{{b:\"{}", again("x")),
+        "broken strings" => again("\"\n"),
+        "an address without an end" => format!("a{{b:url({}", again("x")),
+        "bad addresses" => again("url(()"),
+        "a long name" => again("a"),
+        "escapes" => again("\\61 "),
+        "backslashes" => again("\\"),
+        "broken escapes" => again("\\\n"),
+        "digits" => again("1"),
+        "numbers" => again("+.1e1"),
+        "!" => format!("a{{b:{}}}", again("!")),
+        "!important" => format!("a{{b:{}}}", again("!important ")),
+        "colons" => format!("a{{{}}}", again("a:")),
+        "@a" => again("@a "),
+        "<!--" => again("<!--"),
+        "lines" => again("\r"),
+        _ => panic!("no such text"),
+    }
+}
+
+const HARD: [&str; 34] = [
+    "rules", "rules in @media", "empty rules in @media", "custom properties in @media", "a:b{ in each other", "a:{ in each other", "a{ in each other",
+    "--a:{ in each other", "@a{ in each other", "( in each other", "f( in each other", "blocks with a broken string", ")", ";", ",", "names", "comments",
+    "a comment without an end", "a string without an end", "broken strings", "an address without an end", "bad addresses", "a long name", "escapes",
+    "backslashes", "broken escapes", "digits", "numbers", "!", "!important", "colons", "@a", "<!--", "lines",
+];
+
+/// Reads `source`, goes over all that is in it at every level, and asks of each declaration what most programs ask. It gives the times for the
+/// reading and for the rest, in microseconds.
+fn work(source: &str, refuse: bool) -> (u128, u128) {
+    let (mut read, mut walk) = (u128::MAX, u128::MAX);
+    for _ in 0..3 {
+        let start = Instant::now();
+        let css = Css::new(source).expect("a short text");
+        read = read.min(start.elapsed().as_micros());
+        let start = Instant::now();
+        let mut open: Vec<Items> = vec![css.rules()];
+        let mut found = 0;
+        while let Some(mut items) = open.pop() {
+            while let Some(item) = items.next() {
+                match item {
+                    Item::Rule(rule) => {
+                        found += rule.prelude().trimmed().range().0;
+                        if let Some(block) = rule.block() {
+                            open.push(block.contents());
+                        }
+                    }
+                    Item::Declaration(declaration) => {
+                        found += declaration.value().split_commas().len();
+                        if refuse || !declaration.value().is_declaration_value() {
+                            items.not_valid();
+                        }
+                    }
+                    Item::Dropped(problem) => found += problem.at(),
+                }
+            }
+        }
+        for token in css.tokens() {
+            found += token.value().len();
+            if let Some(number) = token.number() {
+                found += number.value() as usize & 1;
+            }
+        }
+        let lines = Lines::new(css.text());
+        for problem in css.problems() {
+            found += lines.position(problem.at()).1;
+        }
+        let mut writer = Writer::new();
+        writer.push_values(css.values());
+        found += writer.finish().len();
+        assert!(found < usize::MAX);
+        walk = walk.min(start.elapsed().as_micros());
+    }
+    (read, walk)
+}
+
+fn run_times(only: &[&str]) -> bool {
+    let mut is_right = true;
+    println!("{:30} {:>23} {:>23} {:>23}", "microseconds", "20 kB: read, walk", "200 kB: read, walk", "all refused");
+    for name in HARD {
+        if only.len() > 0 && !only.contains(&name) {
+            continue;
+        }
+        let (few, many) = (hard(name, 20_000), hard(name, 200_000));
+        let (first, second, refused) = (work(&few, false), work(&many, false), work(&many, true));
+        println!("{name:30} {:>11} {:>11} {:>11} {:>11} {:>11} {:>11}", first.0, first.1, second.0, second.1, refused.0, refused.1);
+        // Ten times the text may take 30 times as long, since the larger does not fit the processor's caches. A square takes 100.
+        if second.0 > 30 * first.0.max(100) || second.1 > 30 * first.1.max(100) || refused.1 > 30 * first.1.max(100) {
+            println!("  too long");
+            is_right = false;
+        }
+    }
+    is_right
+}
+
+/// The most memory that the program had since `forget_peak`, in bytes.
+fn peak() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").expect("status");
+    let line = status.lines().find(|l| l.starts_with("VmHWM")).expect("VmHWM");
+    let kilobytes: usize = line.split_whitespace().nth(1).expect("a number").parse().expect("a number");
+    kilobytes * 1024
+}
+
+/// The time and the memory that reading a file takes, beside the text that is given.
+fn run_file(name: &str) {
+    let source = std::fs::read_to_string(name).expect(name);
+    std::fs::write("/proc/self/clear_refs", "5").expect("clear_refs");
+    let before = peak();
+    let css = Css::new(&source).expect("a short text");
+    let taken = peak() - before;
+    let (read, walk) = work(&source, false);
+    let tokens = css.tokens().count();
+    println!("{} bytes, {tokens} tokens, read in {read} us, walked in {walk} us, {taken} bytes taken, {:.1} for each", source.len(), taken as f64 / source.len() as f64);
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = arguments.iter().map(|a| a.as_str()).collect();
+    let is_right = match words.as_slice() {
+        ["cases"] => run_parsing() & run_nth() & run_bytes() & run_wpt(),
+        ["times", only @ ..] => run_times(only),
+        ["hard", name] => {
+            print!("{}", hard(name, 1_000_000));
+            true
+        }
+        ["file", name] => {
+            run_file(name);
+            true
+        }
+        // Reads a list of pairs of a kind and a text, and writes what it makes of each, a line for each.
+        ["results", name] => {
+            let source = std::fs::read_to_string(name).expect(name);
+            for case in json::parse(&source).list() {
+                let mut line = String::new();
+                result(case.list()[0].as_text().expect("a kind"), case.list()[1].as_text().expect("a text")).write(&mut line);
+                println!("{line}");
+            }
+            true
+        }
+        _ => {
+            eprintln!("usage: conformance cases | times [NAME...] | hard NAME | file FILE | results FILE");
+            false
+        }
+    };
+    if is_right { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

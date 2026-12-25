@@ -1,0 +1,9 @@
+snip
+Copyright 2026 The snip contributors
+
+snip follows the text of CSS Syntax Module Level 3, https://drafts.csswg.org/css-syntax/, as it is in
+https://github.com/w3c/csswg-drafts at fbcb8f4a4c3f7dbd37fece6253854d61ec59d34a. It has none of that text in it.
+
+In the repository, and not in the can: conformance/css-parsing-tests is by Simon Sapin and others, in the public
+domain (CC0 1.0), and conformance/wpt is by the web-platform-tests contributors, under the 3-Clause BSD License.
+Their licences are beside them.

@@ -1,0 +1,25 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads the syntax of CSS: text into tokens, rules and declarations, without knowing what any of them means, and back into text.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod chars;
+mod css;
+mod items;
+mod lines;
+mod micro;
+mod problem;
+mod scan;
+#[cfg(test)]
+mod tests;
+mod write;
+
+pub use css::{Css, Kind, MAX_LENGTH, Number, Parts, Token, Tokens, TooLong, Values};
+pub use items::{Declaration, Item, Items, Rule};
+pub use lines::Lines;
+pub use micro::{charset, nth, unicode_ranges};
+pub use problem::{Problem, ProblemKind, Problems};
+pub use write::{Writer, escape_ident, escape_string};

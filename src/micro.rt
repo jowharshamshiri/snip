@@ -1,0 +1,288 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The small notations that CSS Syntax 3 defines itself: An+B (§6), `<urange>`, and the encoding that a sheet declares (§3.2).
+
+use crate::chars::{hex, is_digit, is_space};
+use crate::css::{Kind, Number, Token, Values};
+
+/// The number that decimal digits with or without a sign make, or the end of `i32` that it is beyond.
+fn clamped(text: &str) -> i32 {
+    let mut value: i64 = 0;
+    let mut is_negative = false;
+    for &byte in text.as_bytes() {
+        if byte == b'-' {
+            is_negative = true;
+        } else if byte >= b'0' && byte <= b'9' && value < 10_000_000_000 {
+            value = value.saturating_mul(10).saturating_add((byte - b'0') as i64);
+        }
+    }
+    if is_negative {
+        value = value.saturating_neg();
+    }
+    if value > 0x7FFF_FFFF {
+        i32::MAX
+    } else if value < -0x8000_0000 {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
+/// The whole number that `token` is, if it is one, with a sign or without as `signed` says.
+fn whole<'c>(token: Option<Token<'c>>, signed: bool) -> Option<Number<'c>> {
+    let token = token?;
+    if token.kind() != Kind::Number {
+        return None;
+    }
+    let number = token.number()?;
+    if number.is_integer() && number.has_sign() == signed { Some(number) } else { None }
+}
+
+/// `A` and `B` of `An+B`, as `:nth-child()` has it: `2n+1`, `odd`, `-n + 3`, `5`. White space around it is allowed. A number beyond `i32` is the
+/// largest or smallest that it has.
+pub fn nth(values: Values<'_>) -> Option<(i32, i32)> {
+    let mut parts = values.trimmed().iter();
+    let mut first = parts.next()?;
+    // A `+` belongs to the name right after it.
+    let has_plus = first.is_delim('+');
+    if has_plus {
+        first = parts.next()?;
+        if first.kind() != Kind::Ident {
+            return None;
+        }
+    }
+    let mut second = parts.next();
+    let has_space = is_space_token(second);
+    if has_space {
+        second = parts.next();
+    }
+    if !has_plus {
+        let fixed = if first.is_ident("odd") {
+            Some((2, 1))
+        } else if first.is_ident("even") {
+            Some((2, 0))
+        } else if first.kind() == Kind::Number {
+            let number = first.number()?;
+            if number.is_integer() { Some((0, clamped(number.text()))) } else { None }
+        } else {
+            None
+        };
+        if fixed.is_some() || first.kind() == Kind::Number {
+            return if second.is_none() { fixed } else { None };
+        }
+    }
+    let value = first.value();
+    let name = value.as_ref();
+    // The `n` and what is after it in the same token.
+    let (a, rest) = match first.kind() {
+        Kind::Dimension => {
+            let number = first.number()?;
+            if !number.is_integer() {
+                return None;
+            }
+            (clamped(number.text()), name)
+        }
+        Kind::Ident => match name.strip_prefix("-") {
+            Some(rest) if !has_plus => (-1, rest),
+            _ => (1, name),
+        },
+        _ => return None,
+    };
+    let tail = match rest.strip_prefix("n") {
+        Some(tail) => tail,
+        None => rest.strip_prefix("N")?,
+    };
+    if tail == "-" {
+        // `n- 3`.
+        let number = whole(second, false)?;
+        return if parts.next().is_none() { Some((a, negated(number.text()))) } else { None };
+    }
+    if let Some(digits) = tail.strip_prefix("-") {
+        // `n-3`.
+        for &byte in digits.as_bytes() {
+            if !is_digit(byte as u32) {
+                return None;
+            }
+        }
+        return if second.is_none() { Some((a, negated(digits))) } else { None };
+    }
+    if tail.len() > 0 {
+        return None;
+    }
+    let Some(sign) = second else { return Some((a, 0)) };
+    if let Some(number) = whole(second, true) {
+        // `n +3`.
+        return if parts.next().is_none() { Some((a, clamped(number.text()))) } else { None };
+    }
+    let is_minus = sign.is_delim('-');
+    if !is_minus && !sign.is_delim('+') {
+        return None;
+    }
+    // `n + 3`.
+    let mut last = parts.next();
+    if is_space_token(last) {
+        last = parts.next();
+    }
+    let number = whole(last, false)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((a, if is_minus { negated(number.text()) } else { clamped(number.text()) }))
+}
+
+fn is_space_token(token: Option<Token<'_>>) -> bool {
+    match token {
+        Some(token) => token.kind() == Kind::Whitespace,
+        None => false,
+    }
+}
+
+/// The number of `digits` below zero.
+fn negated(digits: &str) -> i32 {
+    let mut text = String::from("-");
+    text.push_str(digits);
+    clamped(text.as_str())
+}
+
+/// A text without the comments that `<urange>` may have between its tokens: after a `+`, and before a `+`, `-` or `?`. Another one stays, and so
+/// parts what is around it.
+fn joined(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    for _ in 0..bytes.len() {
+        let Some(&byte) = bytes.get(at) else { break };
+        if byte == b'/' && bytes.get(at.saturating_add(1)) == Some(&b'*') {
+            let mut end = at.saturating_add(2);
+            for _ in end..bytes.len() {
+                if bytes.get(end) == Some(&b'*') && bytes.get(end.saturating_add(1)) == Some(&b'/') {
+                    break;
+                }
+                end = end.saturating_add(1);
+            }
+            end = end.saturating_add(2);
+            let is_between = match bytes.get(end) {
+                Some(&next) => next == b'+' || next == b'-' || next == b'?' || next == b'/',
+                None => true,
+            };
+            if is_between || out.last() == Some(&b'+') {
+                at = end;
+                continue;
+            }
+        }
+        out.push(byte);
+        at = at.saturating_add(1);
+    }
+    out
+}
+
+/// The ranges of characters of a `unicode-range` descriptor, from its text: `U+26, U+0-7F, U+4??`. The first and the last of each are in it, and
+/// none is beyond U+10FFFF. None if any of them is not one.
+///
+/// It takes text and not `Values`, since the tokens of `U+1e3` are not those of a number: give it `Declaration::value().text()`.
+pub fn unicode_ranges(text: &str) -> Option<Vec<(u32, u32)>> {
+    let bytes = joined(text);
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for part in bytes.as_slice().split(|&byte| byte == b',') {
+        out.push(unicode_range(part)?);
+    }
+    Some(out)
+}
+
+/// The number of up to `most` hexadecimal digits from `from` on, and how many there are.
+fn hexadecimal(bytes: &[u8], from: usize, most: usize) -> (u32, usize)
+    ensures few { result.1 ≤ most }
+{
+    let mut number: u32 = 0;
+    for count in 0..most {
+        let digit = match bytes.get(from.saturating_add(count)) {
+            Some(&byte) => hex(byte as u32),
+            None => None,
+        };
+        let Some(digit) = digit else { return (number, count) };
+        number = number.saturating_mul(16).saturating_add(digit);
+    }
+    (number, most)
+}
+
+fn unicode_range(part: &[u8]) -> Option<(u32, u32)> {
+    let mut start: usize = 0;
+    for &byte in part {
+        if !is_space(byte as u32) {
+            break;
+        }
+        start = start.saturating_add(1);
+    }
+    let mut end = part.len();
+    for &byte in part.iter().rev() {
+        if !is_space(byte as u32) {
+            break;
+        }
+        end = end.saturating_sub(1);
+    }
+    let bytes = part.get(start..end)?;
+    let first = *bytes.get(0)?;
+    if (first != b'u' && first != b'U') || bytes.get(1) != Some(&b'+') {
+        return None;
+    }
+    let (mut low, digits) = hexadecimal(bytes, 2, 6);
+    let mut high = low;
+    let mut at = digits.saturating_add(2);
+    let mut has_wild = false;
+    for _ in digits..6 {
+        if bytes.get(at) != Some(&b'?') {
+            break;
+        }
+        has_wild = true;
+        low = low.saturating_mul(16);
+        high = high.saturating_mul(16).saturating_add(15);
+        at = at.saturating_add(1);
+    }
+    if at == 2 {
+        return None;
+    }
+    if !has_wild && bytes.get(at) == Some(&b'-') {
+        let (last, count) = hexadecimal(bytes, at.saturating_add(1), 6);
+        if count == 0 {
+            return None;
+        }
+        high = last;
+        at = at.saturating_add(1).saturating_add(count);
+    }
+    if at != bytes.len() || high > 0x10FFFF || low > high { None } else { Some((low, high)) }
+}
+
+/// The names that the Encoding Standard has for UTF-16.
+const UTF_16: [&str; 9] =
+    ["utf-16", "utf-16le", "utf-16be", "unicode", "unicodefeff", "unicodefffe", "ucs-2", "iso-10646-ucs-2", "csunicode"];
+
+/// The name of the encoding that a sheet's bytes declare for themselves, if they begin with `@charset "…";`, written just so.
+///
+/// It is a label as the Encoding Standard has them, and may be one that nobody knows. For UTF-16 it is `utf-8`: what is
+/// readable as `@charset` is not in UTF-16. A byte order mark, and an encoding that came with the sheet, as in HTTP's `Content-Type`, go
+/// before it; without any of them a sheet is in UTF-8.
+pub fn charset(bytes: &[u8]) -> Option<&str> {
+    let rest = bytes.strip_prefix(b"@charset \"")?;
+    let mut length: usize = 0;
+    // The whole declaration is in the first 1024 bytes, 12 of which are not the name.
+    for &byte in rest {
+        if byte == b'"' || byte >= 0x80 {
+            break;
+        }
+        length = length.saturating_add(1);
+    }
+    if length > 1012 || rest.get(length) != Some(&b'"') || rest.get(length.saturating_add(1)) != Some(&b';') {
+        return None;
+    }
+    let label = match std::str::from_utf8(rest.get(..length)?) {
+        Ok(label) => label.trim_ascii(),
+        Err(_) => return None,
+    };
+    for name in UTF_16 {
+        if label.eq_ignore_ascii_case(name) {
+            return Some("utf-8");
+        }
+    }
+    Some(label)
+}

@@ -1,0 +1,12 @@
+-- Copyright 2026 The snip contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is promised of the text that an error is written as.
+from Prim.Native.Nat use ℕ
+from Rattle.std.specs.Fmt use Text
+from RattleGenerated.Prelude use ⊤
+from std.List use List
+
+-- That there is one, whatever its bytes.
+abbrev pub any_text : Text
+any_text = λ _. ⊤

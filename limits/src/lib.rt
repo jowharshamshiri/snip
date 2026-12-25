@@ -1,0 +1,201 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`) and that it ends, and calls all of snip. Its proof
+//! fails if snip does not say the same of its own functions.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use snip::{
+    Css, Declaration, Item, Items, Kind, Lines, MAX_LENGTH, Problem, Rule, Token, TooLong, Values, Writer, charset, escape_ident, escape_string, nth,
+    unicode_ranges,
+};
+
+/// The addresses that a sheet refers to.
+pub fn addresses(sheet: &str) -> Result<Vec<String>, TooLong> {
+    let css = Css::new(sheet)?;
+    let mut found: Vec<String> = Vec::new();
+    for token in css.tokens() {
+        if let Some(address) = token.url() {
+            found.push(address.into_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// The declarations of a `style` attribute: the property, its value, and whether it is important.
+pub fn style(attribute: &str) -> Result<Vec<(String, String, bool)>, TooLong> {
+    let css = Css::new(attribute)?;
+    let mut found: Vec<(String, String, bool)> = Vec::new();
+    for item in css.contents() {
+        if let Item::Declaration(declaration) = item {
+            found.push((declaration.name().into_owned(), declaration.value().closed_text().into_owned(), declaration.is_important()));
+        }
+    }
+    Ok(found)
+}
+
+/// `sheet` with the class `old` called `new`. All else stays as it was, byte for byte.
+pub fn rename_class(sheet: &str, old: &str, new: &str) -> Result<String, TooLong> {
+    let css = Css::new(sheet)?;
+    let mut out = String::new();
+    let mut done: usize = 0;
+    // The walks that are open, the innermost last. Each token begins at most one rule, which bounds the steps.
+    let mut open: Vec<Items> = Vec::new();
+    open.push(css.rules());
+    for _ in 0..sheet.len().saturating_mul(2).saturating_add(2) {
+        let Some(mut items) = open.pop() else { break };
+        let Some(item) = items.next() else { continue };
+        open.push(items);
+        if let Item::Rule(rule) = item {
+            for token in rule.prelude().tokens() {
+                if token.kind() == Kind::Ident && token.follows('.') && token.value().as_ref() == old {
+                    out.push_str(sheet.get(done..token.start()).unwrap_or(""));
+                    out.push_str(escape_ident(new).as_str());
+                    done = token.end();
+                }
+            }
+            if let Some(block) = rule.block() {
+                open.push(block.contents());
+            }
+        }
+    }
+    out.push_str(sheet.get(done..).unwrap_or(""));
+    Ok(out)
+}
+
+/// What is wrong with a sheet, a line for each.
+pub fn mistakes(sheet: &str) -> Result<String, TooLong> {
+    let css = Css::new(sheet)?;
+    let lines = Lines::new(sheet);
+    let mut out = String::new();
+    for problem in css.problems() {
+        let (line, column) = lines.position(problem.at());
+        out.push_str(line.to_string().as_str());
+        out.push(':');
+        out.push_str(column.to_string().as_str());
+        out.push_str(": ");
+        out.push_str(problem.to_string().as_str());
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The declarations that `is_known` takes, with what is refused read again as rules.
+pub fn known(css: &Css) -> usize {
+    let mut items = css.contents();
+    let mut count: usize = 0;
+    while let Some(item) = items.next() {
+        if let Item::Declaration(declaration) = item {
+            if declaration.is("color") && declaration.value().is_declaration_value() {
+                count = count.saturating_add(1);
+            } else {
+                items.not_valid();
+            }
+        }
+    }
+    count
+}
+
+/// The sizes of all that a sheet has.
+pub fn size(sheet: String) -> usize {
+    let css = match Css::from_string(sheet) {
+        Ok(css) => css,
+        Err(error) => return error.to_string().len(),
+    };
+    let mut sum = css.text().len().saturating_add(css.values().text().len());
+    for item in css.declarations() {
+        sum = sum.saturating_add(match item {
+            Item::Rule(rule) => of_rule(rule),
+            Item::Declaration(declaration) => of_declaration(declaration),
+            Item::Dropped(problem) => of_problem(problem),
+        });
+    }
+    for token in css.tokens() {
+        sum = sum.saturating_add(of_token(token));
+    }
+    let one = match css.rule() {
+        Ok(rule) => of_rule(rule),
+        Err(problem) => of_problem(problem),
+    };
+    let other = match css.declaration() {
+        Ok(declaration) => of_declaration(declaration),
+        Err(problem) => of_problem(problem),
+    };
+    let last = match css.value() {
+        Ok(token) => of_token(token),
+        Err(problem) => of_problem(problem),
+    };
+    sum.saturating_add(one).saturating_add(other).saturating_add(last)
+}
+
+fn of_rule(rule: Rule<'_>) -> usize {
+    let name = match rule.at_name() {
+        Some(name) => name.as_ref().len(),
+        None => 0,
+    };
+    if rule.is_at("media") { rule.range().1 } else { name.saturating_add(of_values(rule.prelude())) }
+}
+
+fn of_declaration(declaration: Declaration<'_>) -> usize {
+    if declaration.is_custom() { declaration.range().0 } else { of_values(declaration.value()) }
+}
+
+fn of_problem(problem: Problem) -> usize {
+    if problem.kind() == snip::ProblemKind::Empty { problem.range().0 } else { problem.at() }
+}
+
+fn of_values(values: Values<'_>) -> usize {
+    let mut sum = values.trimmed().range().1;
+    if values.is_empty() {
+        return 0;
+    }
+    for part in values.split_commas() {
+        sum = sum.saturating_add(part.text().len());
+    }
+    for part in values.iter() {
+        sum = sum.saturating_add(part.whole().range().1);
+    }
+    if let Some((a, b)) = nth(values) {
+        sum = if a < b { sum } else { 0 };
+    }
+    if let Some(ranges) = unicode_ranges(values.text()) {
+        sum = sum.saturating_add(ranges.len());
+    }
+    sum
+}
+
+fn of_token(token: Token<'_>) -> usize {
+    let mut sum = token.text().len().saturating_add(token.closed_text().as_ref().len());
+    if token.is_ident("red") || token.is_function("rgb") || token.is_delim('+') || token.is_id() {
+        sum = 0;
+    }
+    if let Some(number) = token.number() {
+        if number.has_sign() && number.is_integer() && number.integer().is_some() && number.value() < 0.0 {
+            sum = sum.saturating_add(number.text().len());
+        }
+    }
+    if let Some(unit) = token.unit() {
+        sum = sum.saturating_add(unit.as_ref().len());
+    }
+    if let Some(block) = token.block() {
+        sum = sum.saturating_add(block.range().0);
+    }
+    sum
+}
+
+/// A text put together from parts.
+pub fn written(css: &Css, bytes: &[u8]) -> Result<String, TooLong> {
+    let mut writer = Writer::new();
+    writer.push_text(charset(bytes).unwrap_or("a"))?;
+    for token in css.tokens() {
+        writer.push(token);
+    }
+    writer.push_values(css.values());
+    writer.push_ident("a");
+    writer.push_string("b");
+    let mut out = writer.finish();
+    out.push_str(escape_string("c").as_str());
+    if out.len() > MAX_LENGTH { Err(TooLong) } else { Ok(out) }
+}

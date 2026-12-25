@@ -1,0 +1,163 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the standard calls the characters, and what an escape stands for.
+
+/// What `Scanner::peek` gives behind the end of the text: no byte is this large.
+pub(crate) const END: u32 = 0x100;
+
+pub(crate) fn is_newline(c: u32) -> bool {
+    c == 0x0A || c == 0x0C || c == 0x0D
+}
+
+pub(crate) fn is_space(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || is_newline(c)
+}
+
+pub(crate) fn is_digit(c: u32) -> bool {
+    c >= 0x30 && c <= 0x39
+}
+
+/// The value of a hexadecimal digit.
+pub(crate) fn hex(c: u32) -> Option<u32>
+    ensures small { (digit : ℕ) → result ≡ Some digit → digit < 16 }
+{
+    if c >= 0x30 && c <= 0x39 {
+        Some(c - 0x30)
+    } else if c >= 0x41 && c <= 0x46 {
+        Some(c - 0x37)
+    } else if c >= 0x61 && c <= 0x66 {
+        Some(c - 0x57)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_hex(c: u32) -> bool {
+    hex(c).is_some()
+}
+
+/// Whether a name may begin with `c`. U+0000 counts, since it is read as U+FFFD.
+pub(crate) fn is_name_start(c: u32) -> bool {
+    (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || c == 0x5F || c == 0 || is_wide_name(c)
+}
+
+pub(crate) fn is_name(c: u32) -> bool {
+    is_name_start(c) || is_digit(c) || c == 0x2D
+}
+
+/// The characters beyond ASCII that names may have.
+fn is_wide_name(c: u32) -> bool {
+    c == 0xB7
+        || (c >= 0xC0 && c <= 0xD6)
+        || (c >= 0xD8 && c <= 0xF6)
+        || (c >= 0xF8 && c <= 0x37D)
+        || (c >= 0x37F && c <= 0x1FFF)
+        || c == 0x200C
+        || c == 0x200D
+        || c == 0x203F
+        || c == 0x2040
+        || (c >= 0x2070 && c <= 0x218F)
+        || (c >= 0x2C00 && c <= 0x2FEF)
+        || (c >= 0x3001 && c <= 0xD7FF)
+        || (c >= 0xF900 && c <= 0xFDCF)
+        || (c >= 0xFDF0 && c <= 0xFFFD)
+        || c >= 0x10000
+}
+
+/// Characters that an address without quotes may not have.
+pub(crate) fn is_unprintable(c: u32) -> bool {
+    (c >= 0x01 && c <= 0x08) || c == 0x0B || (c >= 0x0E && c <= 0x1F) || c == 0x7F
+}
+
+/// Where a text with escapes comes from, which decides what ends it and what a `\` at the end of the input is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Name,
+    /// The text between the quotes.
+    String,
+    /// The text after `url(` and white space, which may have more at its end than the address.
+    Url,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Plain,
+    /// After a `\`.
+    Escape,
+    /// In the digits of an escape.
+    Digits,
+    /// After a carriage return that a line feed may belong to.
+    Return,
+}
+
+/// The character that an escape's number stands for.
+fn numbered(number: u32) -> char {
+    match char::from_u32(number) {
+        Some(c) if c != '\0' => c,
+        _ => '\u{FFFD}',
+    }
+}
+
+/// `raw` with its escapes as what they stand for, and U+FFFD for U+0000.
+pub(crate) fn unescape(raw: &str, source: Source) -> String {
+    let mut out = String::new();
+    let mut mode = Mode::Plain;
+    let mut number: u32 = 0;
+    let mut digits: u32 = 0;
+    for c in raw.chars() {
+        let code = c as u32;
+        if mode == Mode::Escape {
+            if let Some(digit) = hex(code) {
+                number = digit;
+                digits = 1;
+                mode = Mode::Digits;
+                continue;
+            }
+            mode = Mode::Plain;
+            if source == Source::String && is_newline(code) {
+                if c == '\r' {
+                    mode = Mode::Return;
+                }
+            } else {
+                out.push(if c == '\0' { '\u{FFFD}' } else { c });
+            }
+            continue;
+        }
+        if mode == Mode::Digits {
+            if digits < 6 {
+                if let Some(digit) = hex(code) {
+                    number = number.saturating_mul(16).saturating_add(digit);
+                    digits = digits.saturating_add(1);
+                    continue;
+                }
+            }
+            out.push(numbered(number));
+            mode = Mode::Plain;
+            if is_space(code) {
+                if c == '\r' {
+                    mode = Mode::Return;
+                }
+                continue;
+            }
+        } else if mode == Mode::Return {
+            mode = Mode::Plain;
+            if c == '\n' {
+                continue;
+            }
+        }
+        if c == '\\' {
+            mode = Mode::Escape;
+        } else if source == Source::Url && (is_space(code) || c == ')') {
+            return out;
+        } else {
+            out.push(if c == '\0' { '\u{FFFD}' } else { c });
+        }
+    }
+    if mode == Mode::Digits {
+        out.push(numbered(number));
+    } else if mode == Mode::Escape && source != Source::String {
+        out.push('\u{FFFD}');
+    }
+    out
+}

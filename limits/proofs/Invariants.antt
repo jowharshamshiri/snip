@@ -1,0 +1,17 @@
+-- Copyright 2026 The snip contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A loop that refuses declarations ends, since a walk never has more left after that.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.limits.crate.given use known-given
+from Rattle.snip.specs use items_left
+from RattleGenerated.Prelude use ⊤
+
+abbrev pub known {𝓁} : known-given {𝓁, _}
+known = record {
+  loop-items = λ now. ⊤;
+  loop-items-measure = λ now. items_left now.items;
+}

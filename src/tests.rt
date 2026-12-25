@@ -1,0 +1,880 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What each rule of the standard makes of a text, and that what is written reads back the same.
+
+use crate::{
+    Css, Item, Items, Kind, Lines, MAX_LENGTH, Problem, ProblemKind, Token, Values, Writer, charset, escape_ident, escape_string, nth,
+    unicode_ranges,
+};
+use std::string::{String, ToString};
+use std::time::Instant;
+use std::vec::Vec;
+
+#[partial]
+#[unconfined]
+fn read(text: &str) -> Css {
+    Css::new(text).ok().unwrap()
+}
+
+/// Component values with a space between two: `i:` a name, `f:` a function and what is in it, `n:` a number, with its unit after a second
+/// colon, `s:` a string, `u:` an address, `d:` a character, `_` white space, `!` before what is wrong.
+#[partial]
+#[unconfined]
+fn shown(values: Values<'_>) -> String {
+    let mut out = String::new();
+    for token in values.iter() {
+        if out.len() > 0 {
+            out.push(' ');
+        }
+        push_token(&mut out, token);
+    }
+    out
+}
+
+#[partial]
+#[unconfined]
+fn push_token(out: &mut String, token: Token<'_>) {
+    let value = token.value().into_owned();
+    let text = match token.kind() {
+        Kind::Ident => format!("i:{value}"),
+        Kind::Function => format!("f:{value}({})", shown(token.block().unwrap())),
+        Kind::AtKeyword => format!("@{value}"),
+        Kind::Hash => format!("{}{value}", if token.is_id() { "#id:" } else { "#" }),
+        Kind::String => format!("s:{value}"),
+        Kind::BadString => String::from("!string"),
+        Kind::Url => format!("u:{value}"),
+        Kind::BadUrl => String::from("!url"),
+        Kind::Delim => format!("d:{value}"),
+        Kind::Number | Kind::Percentage | Kind::Dimension => {
+            let number = token.number().unwrap();
+            let kind = if number.is_integer() { "n" } else { "x" };
+            match token.kind() {
+                Kind::Percentage => format!("{kind}:{}%", number.text()),
+                Kind::Dimension => format!("{kind}:{}:{value}", number.text()),
+                _ => format!("{kind}:{}", number.text()),
+            }
+        }
+        Kind::Whitespace => String::from("_"),
+        Kind::OpenCurly => format!("{{{}}}", shown(token.block().unwrap())),
+        Kind::OpenSquare => format!("[{}]", shown(token.block().unwrap())),
+        Kind::OpenParen => format!("({})", shown(token.block().unwrap())),
+        Kind::CloseCurly | Kind::CloseSquare | Kind::CloseParen => format!("!{}", token.text()),
+        _ => String::from(token.text()),
+    };
+    out.push_str(text.as_str());
+}
+
+/// Items with a space between two: `name=value`, with `!` behind an important one, `rule<prelude>{contents}`, `@name<prelude>{contents}`,
+/// and `?` with the kind of what is dropped. Declarations of the properties `refused` are not valid.
+#[partial]
+#[unconfined]
+fn items(walk: Items<'_>, refused: &[&str]) -> String {
+    let mut walk = walk;
+    let mut out = String::new();
+    while let Some(item) = walk.next() {
+        let text = match item {
+            Item::Declaration(declaration) => {
+                if refused.iter().any(|name| declaration.is(name)) {
+                    walk.not_valid();
+                    continue;
+                }
+                let mark = if declaration.is_important() { "!" } else { "" };
+                format!("{}={}{mark}", declaration.name().into_owned(), shown(declaration.value()))
+            }
+            Item::Rule(rule) => {
+                let name = match rule.at_name() {
+                    Some(name) => format!("@{}", name.into_owned()),
+                    None => String::from("rule"),
+                };
+                let block = match rule.block() {
+                    Some(block) => format!("{{{}}}", items(block.contents(), refused)),
+                    None => String::new(),
+                };
+                format!("{name}<{}>{block}", shown(rule.prelude()))
+            }
+            Item::Dropped(problem) => format!("?{:?}", problem.kind()),
+        };
+        if out.len() > 0 {
+            out.push(' ');
+        }
+        out.push_str(text.as_str());
+    }
+    out
+}
+
+#[partial]
+#[unconfined]
+fn check(what: &str, text: &str, found: String, wanted: &str) {
+    if found.as_str() != wanted {
+        println!("{what} {text:?}\n  gives  {found}\n  not    {wanted}");
+        panic!();
+    }
+}
+
+#[partial]
+#[unconfined]
+fn check_values(cases: &[(&str, &str)]) {
+    for &(text, wanted) in cases {
+        check("values of", text, shown(read(text).values()), wanted);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn check_contents(refused: &[&str], cases: &[(&str, &str)]) {
+    for &(text, wanted) in cases {
+        check("contents of", text, items(read(text).contents(), refused), wanted);
+    }
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn names_are_read() {
+    check_values(&[
+        ("red -red --red --", "i:red _ i:-red _ i:--red _ i:--"),
+        ("_a A1 a-1 é ·a 日本", "i:_a _ i:A1 _ i:a-1 _ i:é _ i:·a _ i:日本"),
+        ("a\0b", "i:a\u{FFFD}b"),
+        ("a\u{80}b \u{D7} \u{F7}", "i:a d:\u{80} i:b _ d:\u{D7} _ d:\u{F7}"),
+        ("\u{37E}a \u{2000}a \u{2070}a", "d:\u{37E} i:a _ d:\u{2000} i:a _ i:\u{2070}a"),
+        ("- -1 -.5 +.5 -a", "d:- _ n:-1 _ x:-.5 _ x:+.5 _ i:-a"),
+        ("a(b) a (b)", "f:a(i:b) _ i:a _ (i:b)"),
+        ("@media @-a @--b @1 @", "@media _ @-a _ @--b _ d:@ n:1 _ d:@"),
+        ("#a #-a #--1 #1 #-1 #- # #é", "#id:a _ #id:-a _ #id:--1 _ #1 _ #-1 _ #- _ d:# _ #id:é"),
+        ("a\u{B}b", "i:a d:\u{B} i:b"),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn escapes_are_read() {
+    check_values(&[
+        ("\\61 b \\61\tb \\61\r\nb \\61\n\nb", "i:ab _ i:ab _ i:ab _ i:a _ i:b"),
+        ("\\0000611 \\000061 1 \\g \\\"", "i:a1 _ i:a1 _ i:g _ i:\""),
+        ("\\0 \\D800 \\110000 \\10FFFF ", "i:\u{FFFD}\u{FFFD}\u{FFFD}\u{10FFFF}"),
+        ("\\\0a", "i:\u{FFFD}a"),
+        ("\\\na a\\\n", "d:\\ _ i:a _ i:a d:\\ _"),
+        ("-\\61 -\\\n", "i:-a- d:\\ _"),
+        ("a\\", "i:a\u{FFFD}"),
+        ("\\", "i:\u{FFFD}"),
+        ("#\\31 @\\6d", "#id:1 @m"),
+        ("@\\6d #\\\n", "@m _ d:# d:\\ _"),
+        ("\\75 rl(a) u\\52L( 'a')", "u:a _ f:uRL(_ s:a)"),
+        ("\\é1", "i:é1"),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn strings_are_read() {
+    check_values(&[
+        ("'a' \"b'\" 'c\"'", "s:a _ s:b' _ s:c\""),
+        ("'a\\'b\\\nc\\\r\nd\\\re\\\u{c}f'", "s:a'bcdef"),
+        ("'\\61 b\\61\r\nc'", "s:abac"),
+        ("'a\nb", "!string _ i:b"),
+        ("'a\r'", "!string _ s:"),
+        ("'a\u{c}", "!string _"),
+        ("'a", "s:a"),
+        ("\"a\\", "s:a"),
+        ("'a\\61", "s:aa"),
+        ("'a\0b'", "s:a\u{FFFD}b"),
+        ("''\"\"", "s: s:"),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn addresses_are_read() {
+    check_values(&[
+        ("url(a.png) URL( a?b=c \n) url()", "u:a.png _ u:a?b=c _ u:"),
+        ("url('a') url( \"a\" )", "f:url(s:a) _ f:url(_ s:a _)"),
+        ("url(a b) c", "!url _ i:c"),
+        ("url(a\"b) c", "!url _ i:c"),
+        ("url(a'b\\)c) d", "!url _ i:d"),
+        ("url(a(b) c", "!url _ i:c"),
+        ("url(a\u{1}) url(\u{7F}) url(\u{B})", "!url _ !url _ !url"),
+        ("url(a\\\nb) c", "!url _ i:c"),
+        ("url(a\\)b\\61 c)", "u:a)bac"),
+        ("url(a\\", "u:a\u{FFFD}"),
+        ("url(a", "u:a"),
+        ("url( ", "u:"),
+        ("url(a  ", "u:a"),
+        ("url(a\\  )", "u:a "),
+        ("url(\0)", "u:\u{FFFD}"),
+        ("url(/**/a)", "u:/**/a"),
+        ("src(a)", "f:src(i:a)"),
+    ]);
+    let css = read("url(a.png) url('b') url(\"c\" x) URL( 'd') f('e') url(var(--a)) url(a b) url('");
+    let found: Vec<String> = css.tokens().filter_map(|token| token.url()).map(|url| url.into_owned()).collect();
+    assert!(found.join("|") == "a.png|b|c|d|");
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn numbers_are_read() {
+    check_values(&[
+        ("1 +2 -3 .4 5.6 7. 8.a", "n:1 _ n:+2 _ n:-3 _ x:.4 _ x:5.6 _ n:7 d:. _ n:8 d:. i:a"),
+        ("1e2 1E+2 1e-2 1e 1e+ 1e+a", "x:1e2 _ x:1E+2 _ x:1e-2 _ n:1:e _ n:1:e d:+ _ n:1:e d:+ i:a"),
+        ("1px 1.5EM 1-- 1-a 1\\65 2 1e3px", "n:1:px _ x:1.5:EM _ n:1:-- _ n:1:-a _ n:1:e2 _ x:1e3:px"),
+        ("50% .5% 1 %", "n:50% _ x:.5% _ n:1 _ d:%"),
+        ("1-2 1+2 1-->", "n:1 n:-2 _ n:1 n:+2 _ n:1:-- d:>"),
+        ("+-1 --1 +a", "d:+ n:-1 _ i:--1 _ d:+ i:a"),
+        ("1\\", "n:1:\u{FFFD}"),
+    ]);
+    let value = |text: &str| read(text).value().ok().unwrap().number().unwrap().value();
+    assert!(value("1.5e1px") == 15.0 && value("-.25%") == -0.25 && value("+3") == 3.0);
+    assert!(value("1e999") == f64::MAX && value("-1e999") == f64::MIN && value("1e-999") == 0.0);
+    assert!(value(("9".repeat(400)).as_str()) == f64::MAX);
+    let integer = |text: &str| read(text).value().ok().unwrap().number().unwrap().integer();
+    assert!(integer("+12") == Some(12) && integer("-7px") == Some(-7) && integer("1.0") == None && integer("1e1") == None);
+    assert!(integer("9223372036854775807") == Some(i64::MAX) && integer("9223372036854775808") == None);
+    assert!(read("a").value().ok().unwrap().number().is_none());
+    assert!(read("3Px").value().ok().unwrap().unit().unwrap().into_owned() == "Px");
+    assert!(read("3%").value().ok().unwrap().unit().is_none());
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn other_tokens_are_read() {
+    check_values(&[
+        ("<!-- --> <!- <", "<!-- _ --> _ d:< d:! d:- _ d:<"),
+        ("a/**/b/* * / */c/**/", "i:a i:b i:c"),
+        ("/**//**/a /*", "i:a _"),
+        ("/*/ a */b", "i:b"),
+        ("/ * //**/*", "d:/ _ d:* _ d:/ d:*"),
+        (" \t\r\n\u{c} a", "_ i:a"),
+        ("a:b;c,d", "i:a : i:b ; i:c , i:d"),
+        ("~=|=||*", "d:~ d:= d:| d:= d:| d:| d:*"),
+        ("\0", "i:\u{FFFD}"),
+        ("😀 a", "i:😀 _ i:a"),
+        ("\u{FEFF}a", "i:\u{FEFF}a"),
+        ("", ""),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn blocks_are_matched() {
+    check_values(&[
+        ("{a[b(c)d]e}f", "{i:a [f:b(i:c) i:d] i:e} i:f"),
+        ("(a]b)c", "(i:a !] i:b) i:c"),
+        ("(a{b)c}d", "(i:a {i:b !) i:c} i:d)"),
+        (")}]", "!) !} !]"),
+        ("f(a", "f:f(i:a)"),
+        ("[(", "[()]"),
+        ("()()", "() ()"),
+    ]);
+    let css = read("a {b (c)} d");
+    let block = css.values().iter().nth(2).unwrap();
+    assert!(block.whole().text() == "{b (c)}" && block.block().unwrap().text() == "b (c)" && block.text() == "{");
+    assert!(css.tokens().count() == 11 && css.values().iter().count() == 5);
+    assert!(css.values().range() == (0, 11) && block.start() == 2 && block.end() == 3);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_sheet_has_rules() {
+    let check_sheet = |cases: &[(&str, &str)]| {
+        for &(text, wanted) in cases {
+            check("rules of", text, items(read(text).rules(), &[]), wanted);
+        }
+    };
+    check_sheet(&[
+        ("a{b:c}", "rule<i:a>{b=i:c}"),
+        ("a b { c: d; e : f }", "rule<i:a _ i:b _>{c=i:d e=i:f}"),
+        ("@import 'a'; b{}", "@import<_ s:a> rule<i:b>{}"),
+        ("@media a{b{c:d}}", "@media<_ i:a>{rule<i:b>{c=i:d}}"),
+        ("<!-- a{} --> @b;", "rule<i:a>{} @b<>"),
+        ("a", "?MissingBlock"),
+        ("a;b{}", "rule<i:a ; i:b>{}"),
+        ("a}b{}", "rule<i:a !} i:b>{}"),
+        ("@a}b{}", "@a<!} i:b>{}"),
+        ("a:hover{}", "rule<i:a : i:hover>{}"),
+        ("--a:b{}c{}", "?RuleLikeCustomProperty rule<i:c>{}"),
+        ("--a :b{} --a{}", "?RuleLikeCustomProperty rule<i:--a>{}"),
+        ("{}", "rule<>{}"),
+        ("@a", "@a<>"),
+        ("a(;){}", "rule<f:a(;)>{}"),
+        ("a<!--{}", "rule<i:a <!-->{}"),
+        ("a{b:c", "rule<i:a>{b=i:c}"),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_block_has_declarations_and_rules() {
+    check_contents(&[], &[
+        ("a:b;c:d", "a=i:b c=i:d"),
+        (";; a:b ;/**/; c : d ;", "a=i:b c=i:d"),
+        ("a", "?NotADeclaration"),
+        ("a;b:c", "?NotADeclaration b=i:c"),
+        ("a b:c;d:e", "?NotADeclaration d=i:e"),
+        ("1:2;a:b", "?NotADeclaration a=i:b"),
+        ("a:", "a="),
+        ("a:;b:c", "a= b=i:c"),
+        ("a: b  c ", "a=i:b _ i:c"),
+        ("a:b!", "a=i:b d:!"),
+        ("a{b:c}d:e", "rule<i:a>{b=i:c} d=i:e"),
+        ("a:hover{b:c}d:e", "rule<i:a : i:hover>{b=i:c} d=i:e"),
+        ("&:hover{b:c}", "rule<d:& : i:hover>{b=i:c}"),
+        ("@a b;c:d", "@a<_ i:b> c=i:d"),
+        ("@a{b:c}d:e", "@a<>{b=i:c} d=i:e"),
+        ("a:b}c:d", "a=i:b"),
+        ("@a}c:d", "@a<>"),
+        ("a}c:d", "?NotADeclaration"),
+        ("}a:b", ""),
+        ("a:(;)b;c:d", "a=(;) i:b c=i:d"),
+        ("a:b);c:d", "a=i:b !) c=i:d"),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_block_as_a_value_stands_alone() {
+    check_contents(&[], &[
+        ("a:{b}", "a={i:b}"),
+        ("a: {b} ;c:d", "a={i:b} c=i:d"),
+        ("a:{b}c;d:e", "rule<i:a :>{?NotADeclaration} ?NotADeclaration d=i:e"),
+        ("a:{b}{c};d:e", "rule<i:a :>{?NotADeclaration} rule<>{?NotADeclaration} d=i:e"),
+        ("a:b{c}", "rule<i:a : i:b>{?NotADeclaration}"),
+        ("a:{b}!important", "a={i:b}!"),
+        ("a:{b} ! /**/ IMPORTANT ;c:d", "a={i:b}! c=i:d"),
+        ("a:{b} !important x;c:d", "rule<i:a :>{?NotADeclaration} ?NotADeclaration c=i:d"),
+        ("a:{b}!", "rule<i:a :>{?NotADeclaration} ?NotADeclaration"),
+        ("a:{b}!x", "rule<i:a :>{?NotADeclaration} ?NotADeclaration"),
+        ("a:!important{b}", "rule<i:a : d:! i:important>{?NotADeclaration}"),
+        ("a:f({b})c", "a=f:f({i:b}) i:c"),
+        // A custom property takes blocks anywhere, up to the semicolon.
+        ("--a:b{c}d{e};f:g", "--a=i:b {i:c} i:d {i:e} f=i:g"),
+        ("--a:{b}c", "--a={i:b} i:c"),
+        ("--a:{b}!important", "--a={i:b}!"),
+        ("--a:hover{b:c}--a:hover{b:c}", "--a=i:hover {i:b : i:c} i:--a : i:hover {i:b : i:c}"),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn what_is_not_valid_is_read_again() {
+    check_contents(&["a", "--a"], &[
+        ("a:b;c:d", "?NotADeclaration c=i:d"),
+        ("a:{b:c}", "rule<i:a :>{b=i:c}"),
+        ("a:{b:c};d:e", "rule<i:a :>{b=i:c} d=i:e"),
+        ("a:b", "?NotADeclaration"),
+        ("--a:b{c}d;e:f", "?RuleLikeCustomProperty e=i:f"),
+        ("--a:b;e:f", "?NotADeclaration e=i:f"),
+        ("a:a:a:b;c:d", "?NotADeclaration c=i:d"),
+    ]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn refusing_twice_or_too_early_does_nothing() {
+    let css = read("a{}b:c;d:e;f:{}");
+    let mut walk = css.contents();
+    walk.not_valid();
+    assert!(matches!(walk.next(), Some(Item::Rule(_))));
+    walk.not_valid();
+    assert!(matches!(walk.next(), Some(Item::Declaration(_))));
+    walk.not_valid();
+    walk.not_valid();
+    let Some(Item::Dropped(problem)) = walk.next() else { panic!() };
+    assert!(problem.range() == (3, 6));
+    walk.not_valid();
+    let Some(Item::Declaration(declaration)) = walk.next() else { panic!() };
+    assert!(declaration.is("d") && declaration.range() == (7, 10));
+    assert!(matches!(walk.next(), Some(Item::Declaration(_))));
+    walk.not_valid();
+    assert!(matches!(walk.next(), Some(Item::Rule(_))));
+    assert!(walk.next().is_none());
+    walk.not_valid();
+    assert!(walk.next().is_none());
+    // A list has no rules to read instead.
+    let css = read("a:b;c:d");
+    let mut walk = css.declarations();
+    assert!(matches!(walk.next(), Some(Item::Declaration(_))));
+    walk.not_valid();
+    let Some(Item::Declaration(declaration)) = walk.next() else { panic!() };
+    assert!(declaration.is("C"));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_list_has_declarations_alone() {
+    let check_list = |text: &str, wanted: &str| check("list", text, items(read(text).declarations(), &[]), wanted);
+    check_list("a:b;c{d:e}f:g;h:i", "a=i:b ?NotADeclaration h=i:i");
+    check_list("@a b;c:d;@e{f:g}h:i", "?NotADeclaration c=i:d ?NotADeclaration h=i:i");
+    check_list("a:b}c:d;e:f", "a=i:b !} i:c : i:d e=i:f");
+    check_list("a:b{c};d:e", "?NotADeclaration d=i:e");
+    check_list("a}b;c:d", "?NotADeclaration c=i:d");
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn importance_is_taken_off() {
+    check_contents(&[], &[
+        ("a:b!important", "a=i:b!"),
+        ("a:b ! important ;c:d", "a=i:b! c=i:d"),
+        ("a:b !Imp\\6frtant", "a=i:b!"),
+        ("a:!important", "a=!"),
+        ("a:important", "a=i:important"),
+        ("a:b important", "a=i:b _ i:important"),
+        ("a:b !important c", "a=i:b _ d:! i:important _ i:c"),
+        ("a:b !important!important", "a=i:b _ d:! i:important!"),
+        ("a:b (!important)", "a=i:b _ (d:! i:important)"),
+        ("--a: b !important", "--a=i:b!"),
+        ("--a:!important", "--a=!"),
+    ]);
+    let css = read(" a : b  !important ;");
+    let Some(Item::Declaration(declaration)) = css.contents().next() else { panic!() };
+    assert!(declaration.range() == (1, 18) && declaration.value().range() == (5, 6) && !declaration.is_custom());
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn one_thing_is_read() {
+    let rule = |text: &str| match read(text).rule() {
+        Ok(rule) => shown(rule.prelude()),
+        Err(problem) => format!("{:?} {:?}", problem.kind(), problem.range()),
+    };
+    assert!(rule(" a{} ") == "i:a" && rule("@a b;") == "_ i:b" && rule(" /**/ ") == "Empty (6, 6)");
+    assert!(rule("a{}b") == "Extra (3, 4)" && rule("a b") == "MissingBlock (0, 3)" && rule("--a:b{}") == "RuleLikeCustomProperty (0, 7)");
+    let declaration = |text: &str| match read(text).declaration() {
+        Ok(declaration) => shown(declaration.value()),
+        Err(problem) => format!("{:?} {:?}", problem.kind(), problem.range()),
+    };
+    assert!(declaration(" a:b ") == "i:b" && declaration("a:b;") == "Extra (3, 4)" && declaration("") == "Empty (0, 0)");
+    assert!(declaration("a b") == "NotADeclaration (0, 3)" && declaration("a:b{}") == "NotADeclaration (0, 5)" && declaration("a:b}") == "i:b !}");
+    let value = |text: &str| match read(text).value() {
+        Ok(token) => String::from(token.whole().text()),
+        Err(problem) => format!("{:?} {:?}", problem.kind(), problem.range()),
+    };
+    assert!(value(" f(a b) ") == "f(a b)" && value("a b") == "Extra (2, 3)" && value(" ") == "Empty (1, 1)");
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn rules_know_their_place() {
+    let css = read("@a b{c} @d ; e {f");
+    let ranges: Vec<(usize, usize)> = css.rules().map(|item| match item { Item::Rule(rule) => rule.range(), _ => (0, 0) }).collect();
+    assert!(ranges == [(0, 7), (8, 11), (13, 17)]);
+    let Some(Item::Rule(rule)) = css.rules().next() else { panic!() };
+    assert!(rule.is_at("A") && !rule.is_at("b") && rule.block().unwrap().text() == "c");
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn values_are_taken_apart() {
+    let css = read(" a, f(b,c) ,,d ");
+    let parts: Vec<String> = css.values().split_commas().iter().map(|part| String::from(part.trimmed().text())).collect();
+    assert!(parts.join("|") == "a|f(b,c)||d");
+    assert!(read("").values().split_commas().len() == 1);
+    assert!(css.values().trimmed().text() == "a, f(b,c) ,,d");
+    assert!(read("  ").values().trimmed().is_empty() && read("(a ").values().trimmed().text() == "(a ");
+    let is_value = |text: &str| read(text).values().is_declaration_value();
+    assert!(is_value("a (b;!c) {d}") && !is_value("a;b") && !is_value("a!") && !is_value(" ") && !is_value(""));
+    assert!(!is_value("a)") && !is_value("(a])") && !is_value("('a\n)") && !is_value("(url(a b))"));
+    // What is wrong elsewhere in the text does not count.
+    let css = read("a:b;c:(]);d:e");
+    let values: Vec<bool> =
+        css.contents().map(|item| match item { Item::Declaration(d) => d.value().is_declaration_value(), _ => false }).collect();
+    assert!(values == [true, false, true]);
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn tokens_know_what_is_before_them() {
+    let css = read(".a . a ./**/a >a");
+    let found: Vec<bool> = css.tokens().filter(|token| token.kind() == Kind::Ident).map(|token| token.follows('.')).collect();
+    assert!(found == [true, false, true, false]);
+    let css = read("Red RED( .");
+    let token = |index: usize| css.tokens().nth(index).unwrap();
+    assert!(token(0).is_ident("red") && !token(0).is_function("red") && token(2).is_function("red") && !token(2).is_ident("red"));
+    assert!(token(4).is_delim('.') && !token(4).is_delim(','));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn what_the_end_left_open_is_closed() {
+    for &(text, wanted) in &[
+        ("a", "a"), ("f(a", "f(a)"), ("{[(a", "{[(a)]}"), ("(a)[b", "(a)[b]"), ("'a", "'a'"), ("\"a", "\"a\""), ("(\"a\\", "(\"a\")"), ("a\\", "a\u{FFFD}"),
+        ("url(a", "url(a)"), ("url(a\\", "url(a\u{FFFD})"), ("url(", "url()"), ("url(a b", "url(a b)"), ("(a /*", "(a )"), ("#\\", "#\u{FFFD}"),
+        ("1\\", "1\u{FFFD}"), ("{a\\", "{a\u{FFFD}}"), ("'a\\61", "'a\\61'"),
+    ] {
+        let css = read(text);
+        check("closed text of", text, css.values().closed_text().into_owned(), wanted);
+        assert!(shown(read(wanted).values()) == shown(css.values()));
+    }
+    let css = read("(a)(b");
+    let first = css.values().iter().next().unwrap();
+    assert!(matches!(first.whole().closed_text(), std::borrow::Cow::Borrowed("(a)")) && first.closed_text().as_ref() == "(");
+    let css = read("'a");
+    assert!(css.tokens().next().unwrap().closed_text().as_ref() == "'a'");
+}
+
+#[partial]
+#[unconfined]
+fn problem_list(text: &str) -> String {
+    let mut out = String::new();
+    for problem in read(text).problems() {
+        out.push_str(format!("{:?}@{:?} ", problem.kind(), problem.range()).as_str());
+    }
+    out
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn problems_are_told_in_order() {
+    for &(text, wanted) in &[
+        ("a{b:'c' url(d)}", ""),
+        ("'a\n'b", "BrokenString@(0, 2) UnclosedString@(3, 5) "),
+        ("url(a b) url(c", "BadUrl@(0, 8) UnclosedUrl@(9, 14) "),
+        ("a\\", "BadEscape@(0, 2) "),
+        ("\\\na", "BadEscape@(0, 1) "),
+        ("{(a] f(", "UnclosedBlock@(0, 1) UnclosedBlock@(1, 2) UnopenedBlock@(3, 4) UnclosedBlock@(5, 7) "),
+        (") /* a", "UnopenedBlock@(0, 1) UnclosedComment@(2, 6) "),
+        ("/*", "UnclosedComment@(0, 2) "),
+        ("/**/ /* */", ""),
+    ] {
+        check("problems of", text, problem_list(text), wanted);
+    }
+    let problem: Problem = read("a").rule().err().unwrap();
+    assert!(problem.kind() == ProblemKind::MissingBlock && problem.at() == 0 && problem.to_string() == "a rule without a {} block");
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn places_have_lines_and_columns() {
+    let text = "a\r\né😀b\rc\n\nd\u{c}";
+    let lines = Lines::new(text);
+    let places: [(usize, (usize, usize)); 10] = [
+        (0, (1, 1)), (1, (1, 2)), (3, (2, 1)), (5, (2, 2)), (9, (2, 3)), (11, (3, 1)), (13, (4, 1)), (14, (5, 1)), (16, (6, 1)), (99, (6, 1)),
+    ];
+    for &(at, place) in &places {
+        assert!(lines.position(at) == place);
+    }
+    // Beyond the marks, which are 1,024 bytes apart.
+    let mut long = "é".repeat(3000);
+    long.push('\n');
+    long.push_str("ab".repeat(3000).as_str());
+    let lines = Lines::new(long.as_str());
+    assert!(lines.position(0) == (1, 1) && lines.position(4100) == (1, 2051) && lines.position(6000) == (1, 3001));
+    assert!(lines.position(6001) == (2, 1) && lines.position(11001) == (2, 5001) && lines.position(12001) == (2, 6001));
+    assert!(Lines::new("").position(0) == (1, 1) && Lines::new("\n").position(1) == (2, 1));
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn names_and_strings_are_escaped() {
+    for &(name, wanted) in &[
+        ("", ""), ("-", "\\-"), ("--", "--"), ("a", "a"), ("1a", "\\31 a"), ("-1a", "-\\31 a"), ("-a1", "-a1"), ("a b", "a\\ b"), ("a\nb", "a\\a b"),
+        ("\u{7f}\u{1f}", "\\7f \\1f "), ("a\0", "a\u{FFFD}"), ("é.", "é\\."), ("\u{80}\u{D7}", "\\\u{80}\\\u{D7}"), ("a\\", "a\\\\"), ("a1", "a1"), ("--1", "--1"),
+    ] {
+        check("identifier", name, escape_ident(name), wanted);
+        if name.len() > 0 {
+            let css = read(wanted);
+            assert!(css.value().ok().unwrap().value().into_owned() == name.replace("\0", "\u{FFFD}") && css.values().iter().next().unwrap().kind() == Kind::Ident);
+        }
+    }
+    for &(text, wanted) in &[("", "\"\""), ("a'\"\\", "\"a'\\\"\\\\\""), ("a\n1", "\"a\\a 1\""), ("\0", "\"\u{FFFD}\"")] {
+        check("string", text, escape_string(text), wanted);
+        assert!(read(wanted).value().ok().unwrap().value().into_owned() == text.replace("\0", "\u{FFFD}"));
+    }
+}
+
+/// One of each kind of token as the table of §8 has them, and more that begin or end in a way of their own.
+const PIECES: [&str; 47] = [
+    "a", "-a", "--", "a--", "e1", "f(", "url(b)", "url(b c)", "-", "1", "-1", "+1", ".5", "1.5", "2%", "3px", "3e", "3--", "-->", "(", "*", "%", "@k", "#h", "#1", "#", "@", ".", "+",
+    "/", "<", "!", "<!--", ">", "|", "=", "'s'", ":", ";", ",", "[", "{", "a\\61", "#\\61", "3\\61", "u", "\\-",
+];
+
+#[partial]
+#[unconfined]
+fn kinds(text: &str) -> Vec<(Kind, String)> {
+    read(text).tokens().map(|token| (token.kind(), token.value().into_owned())).collect()
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn every_pair_of_tokens_is_written_and_read_again() {
+    for first in PIECES {
+        for second in PIECES {
+            let mut writer = Writer::new();
+            let mut wanted = kinds(first);
+            wanted.extend(kinds(second));
+            writer.push_text(first).ok().unwrap();
+            writer.push_text(second).ok().unwrap();
+            let text = writer.finish();
+            if kinds(text.as_str()) != wanted {
+                println!("{first:?} and {second:?} are written as {text:?}");
+                panic!();
+            }
+        }
+        // White space after it is not taken for a part of it.
+        let mut writer = Writer::new();
+        writer.push_text(first).ok().unwrap();
+        writer.push_text(" b").ok().unwrap();
+        assert!(kinds(writer.finish().as_str()).len() == kinds(first).len().saturating_add(2));
+    }
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn the_table_of_the_standard_is_kept() {
+    // Rows and columns of §8: a comment is there where the table has a cross, and nowhere else.
+    let rows = ["a", "@k", "#h", "3px", "#", "-", "1", "@", ".", "+", "/"];
+    let columns = ["b", "f(", "url(b)", "url(b c)", "-", "1", "2%", "3px", "-->", "(", "*", "%"];
+    let crosses = [
+        "xxxxxxxxxx  ", "xxxxxxxxx   ", "xxxxxxxxx   ", "xxxxxxxxx   ", "xxxxxxxxx   ", "xxxxxxxxx   ", "xxxx xxxx  x", "xxxxx   x   ", "     xxx    ",
+        "     xxx    ", "          x ",
+    ];
+    for (row, marks) in rows.iter().zip(crosses.iter()) {
+        for (column, mark) in columns.iter().zip(marks.chars()) {
+            let mut writer = Writer::new();
+            writer.push_text(row).ok().unwrap();
+            writer.push_text(column).ok().unwrap();
+            let has_comment = writer.finish().contains("/**/");
+            if has_comment != (mark == 'x') {
+                println!("{row:?} and {column:?}: {has_comment}");
+                panic!();
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn parts_are_put_together() {
+    let mut writer = Writer::new();
+    writer.push_text(".").ok().unwrap();
+    writer.push_ident("1 a");
+    writer.push_ident("");
+    writer.push_text(" {content:").ok().unwrap();
+    writer.push_string("a\"b");
+    writer.push_text("}").ok().unwrap();
+    assert!(writer.finish() == ".\\31 \\ a {content:\"a\\\"b\"}");
+    // A function is its opening token, or all of it.
+    let css = read("f(a b) c");
+    let function = css.tokens().next().unwrap();
+    let mut writer = Writer::new();
+    writer.push(function);
+    writer.push_text(")").ok().unwrap();
+    writer.push_values(function.whole());
+    assert!(writer.finish() == "f()f(a b)");
+    // What was open at the end is closed before something else is written.
+    for &(text, wanted) in &[
+        ("f(a", "f(a)b"), ("'a", "'a'b"), ("a\\", "a\u{FFFD}/**/b"), ("url(a", "url(a)b"), ("{a\\", "{a\u{FFFD}}b"), ("\\\n", "\\\nb"), ("a", "a/**/b"),
+    ] {
+        let css = read(text);
+        let mut writer = Writer::new();
+        writer.push_values(css.values().trimmed());
+        writer.push_ident("b");
+        check("written after", text, writer.finish(), wanted);
+    }
+    // A broken string and a lone `\` are the last on their line.
+    for text in ["'a\n", "\\\n"] {
+        let css = read(text);
+        let mut writer = Writer::new();
+        writer.push(css.tokens().next().unwrap());
+        assert!(writer.finish() == text);
+        let mut writer = Writer::new();
+        for token in css.tokens() {
+            writer.push(token);
+        }
+        assert!(writer.finish() == text);
+    }
+    let mut writer = Writer::new();
+    writer.push_values(read("").values());
+    assert!(writer.finish() == "");
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_plus_b_is_read() {
+    let check_nth = |text: &str, wanted: Option<(i32, i32)>| {
+        let found = nth(read(text).values());
+        if found != wanted {
+            println!("{text:?} gives {found:?}, not {wanted:?}");
+            panic!();
+        }
+    };
+    for &(text, a, b) in &[
+        ("odd", 2, 1), (" EVEN ", 2, 0), ("5", 0, 5), ("-5", 0, -5), ("+5", 0, 5), ("n", 1, 0), ("+n", 1, 0), ("-n", -1, 0), ("N", 1, 0), ("2n", 2, 0),
+        ("-2n+1", -2, 1), ("2n + 1", 2, 1), ("2n - 1", 2, -1), ("2n -1", 2, -1), ("2n +1", 2, 1), ("2n- 1", 2, -1), ("2n-1", 2, -1), ("n-1", 1, -1), ("-n-1", -1, -1),
+        ("+n-1", 1, -1), ("+n- 1", 1, -1), ("n+/**/1", 1, 1), ("99999999999n-99999999999", i32::MAX, i32::MIN), ("+3n", 3, 0), ("-n+3", -1, 3), ("\\6e-1", 1, -1),
+    ] {
+        check_nth(text, Some((a, b)));
+    }
+    for text in [
+        "", " ", "a", "+ n", "+ 5", "2.0", "2.0n", "2n1", "2n 1", "2n + +1", "2n + -1", "2n+ 1.0", "2n- +1", "2n-1 2", "n n", "5 5", "odd 1", "+odd", "+-n", "n-1a", "2n--1", "2n +", "2n-",
+        "2 n", "2px", "n-a", "+2 n", "(n)", "2n + 1 a", "n - n", "--n",
+    ] {
+        check_nth(text, None);
+    }
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn ranges_of_characters_are_read() {
+    let check_ranges = |text: &str, wanted: &[(u32, u32)]| {
+        let found = unicode_ranges(text).unwrap_or(Vec::new());
+        if found.as_slice() != wanted {
+            println!("{text:?} gives {found:?}");
+            panic!();
+        }
+    };
+    check_ranges("U+26", &[(0x26, 0x26)]);
+    check_ranges(" u+0-7F , U+1e3,U+4?? ", &[(0, 0x7F), (0x1E3, 0x1E3), (0x400, 0x4FF)]);
+    check_ranges("U+?", &[(0, 15)]);
+    check_ranges("U+10FFFF", &[(0x10FFFF, 0x10FFFF)]);
+    check_ranges("u/**/+/**/a/**/?", &[(0xA0, 0xAF)]);
+    check_ranges("U+1/**/-/**/2", &[]);
+    check_ranges("U+1/**/-2", &[(1, 2)]);
+    for text in [
+        "", "U+", "U+g", "U +1", "U+ 1", "U+1 2", "U+1-", "U+2-1", "U+110000", "U+0-110000", "U+1234567", "U+??????", "U+1?2", "U+1?-2", "U+1,", "U+1/**/2", "V+1", "U+1-2?",
+        "U+1-1234567",
+    ] {
+        assert!(unicode_ranges(text).is_none());
+    }
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn an_encoding_is_declared() {
+    let check_charset = |bytes: &[u8], wanted: Option<&str>| assert!(charset(bytes) == wanted);
+    check_charset(b"@charset \"iso-8859-2\"; a{}", Some("iso-8859-2"));
+    check_charset(b"@charset \" Latin1 \";", Some("Latin1"));
+    check_charset(b"@charset \"UTF-16be\";", Some("utf-8"));
+    check_charset(b"@charset \"\";", Some(""));
+    for bytes in [
+        "@charset 'a';", "@Charset \"a\";", "@charset  \"a\";", "@charset \"a\" ;", " @charset \"a\";", "@charset \"a", "@charset \"a\"", "@charset \"é\";", "",
+    ] {
+        check_charset(bytes.as_bytes(), None);
+    }
+    let long = |length: usize| format!("@charset \"{}\";", "a".repeat(length));
+    assert!(charset(long(1012).as_bytes()).is_some() && charset(long(1013).as_bytes()).is_none());
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_text_can_be_too_long() {
+    assert!(Css::from_string(" ".repeat(MAX_LENGTH + 1)).err().unwrap().to_string() == "the text is longer than 512 MiB");
+}
+
+/// How long it takes to go over all rules and declarations at all levels, refusing each declaration if `refusing`, in microseconds.
+#[partial]
+#[unconfined]
+fn time(text: &str, refusing: bool) -> u128 {
+    let mut least = u128::MAX;
+    for _ in 0..3 {
+        let start = Instant::now();
+        let css = read(text);
+        let mut open: Vec<Items> = Vec::new();
+        open.push(css.rules());
+        while let Some(mut walk) = open.pop() {
+            while let Some(item) = walk.next() {
+                match item {
+                    Item::Rule(rule) => {
+                        if let Some(block) = rule.block() {
+                            open.push(block.contents());
+                        }
+                    }
+                    Item::Declaration(declaration) => {
+                        if refusing || declaration.value().is_declaration_value() && declaration.name().into_owned() == "x" {
+                            walk.not_valid();
+                        }
+                    }
+                    Item::Dropped(_) => {}
+                }
+            }
+        }
+        least = least.min(start.elapsed().as_micros());
+    }
+    least
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_walk_does_not_read_ahead_again_and_again() {
+    for &(before, again) in &[
+        ("@media all{", "a{}"), ("@media all{", "a:hover{}"), ("@media all{", "--a:b{}"), ("@media all{", "a:{}"), ("@media all{", "a:b;"), ("", "a:b{"), ("", "a:{"), ("", "--a:{"),
+        ("", "@a{"), ("", "a{b:"), ("a{", "a:{}!important "), ("a{b:", "("), ("a{", "a:'\n;"), ("a{", "a:(])"),
+    ] {
+        for refusing in [false, true] {
+            let few = format!("{before}{}", again.repeat(2000));
+            let many = format!("{before}{}", again.repeat(20000));
+            let (first, second) = (time(few.as_str(), refusing), time(many.as_str(), refusing));
+            // Ten times the text. A square would take a hundred times as long.
+            if second > first.max(200).saturating_mul(40) {
+                println!("{again:?}: {first} us, and {second} us for ten times as much");
+                panic!();
+            }
+        }
+    }
+}
+
+/// The third example of README.md: `sheet` with the class `old` called `new`.
+#[partial]
+#[unconfined]
+fn rename(sheet: &str, old: &str, new: &str) -> String {
+    let css = read(sheet);
+    let mut out = String::new();
+    let mut done = 0;
+    let mut open = Vec::new();
+    open.push(css.rules());
+    while let Some(mut items) = open.pop() {
+        let Some(item) = items.next() else { continue };
+        open.push(items);
+        let Item::Rule(rule) = item else { continue };
+        for name in rule.prelude().tokens().filter(|token| token.kind() == Kind::Ident && token.follows('.')) {
+            if name.value().as_ref() == old {
+                out.push_str(sheet.get(done..name.start()).unwrap());
+                out.push_str(escape_ident(new).as_str());
+                done = name.end();
+            }
+        }
+        if let Some(block) = rule.block() {
+            open.push(block.contents());
+        }
+    }
+    out.push_str(sheet.get(done..).unwrap());
+    out
+}
+
+#[test]
+#[partial]
+#[unconfined]
+fn a_class_is_renamed_and_nothing_else() {
+    let sheet = "/* .old */ .old, a:not(.old.older)\r\n{ b: .old; & .\\6f ld {c:'.old'} }\n@media x{ #old .old{} } .Old{}";
+    let wanted = "/* .old */ .\\31 st, a:not(.\\31 st.older)\r\n{ b: .old; & .\\31 st {c:'.old'} }\n@media x{ #old .\\31 st{} } .Old{}";
+    check("renaming in", sheet, rename(sheet, "old", "1st"), wanted);
+}

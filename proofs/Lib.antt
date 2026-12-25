@@ -1,0 +1,24 @@
+-- Copyright 2026 The snip contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.snip.crate.needs use css-impl-Display-for-TooLong-fmt-returns-goal, problem-impl-Display-for-Problem-fmt-returns-goal
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- What is written is the text of the error.
+pub css-impl-Display-for-TooLong-fmt-returns {𝓁} : css-impl-Display-for-TooLong-fmt-returns-goal {𝓁}
+css-impl-Display-for-TooLong-fmt-returns known =
+  let (passes, appends) = known.write_str.ensures.value in
+  (passes, λ stated plain done.
+    let (still_plain, appended) = appends stated plain done in
+    (still_plain, (known.text_of.result.now, tt, appended)))
+
+pub problem-impl-Display-for-Problem-fmt-returns {𝓁} : problem-impl-Display-for-Problem-fmt-returns-goal {𝓁}
+problem-impl-Display-for-Problem-fmt-returns known =
+  let (passes, appends) = known.write_str.ensures.value in
+  (passes, λ stated plain done.
+    let (still_plain, appended) = appends stated plain done in
+    (still_plain, (known.text_of.result.now, tt, appended)))

@@ -1,0 +1,224 @@
+// Copyright 2026 The snip contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writing CSS, so that it reads back as the same tokens (CSS Syntax 3 §8).
+
+use crate::chars::{is_hex, is_name, is_newline, is_space};
+use crate::css::{Css, Kind, Token, TooLong, Values};
+
+const HEX: [char; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
+
+/// Adds an escape by number. The space after it is part of it.
+fn push_number(out: &mut String, c: u32) {
+    out.push('\\');
+    if c >= 16 {
+        out.push(HEX[(c / 16 % 16) as usize]);
+    }
+    out.push(HEX[(c % 16) as usize]);
+    out.push(' ');
+}
+
+/// `name` written as an identifier, with escapes for what one may not have. U+0000 becomes U+FFFD, since CSS cannot say it.
+///
+/// No identifier is empty, so for `""` it is `""`, which is none. For `-` it is `\-`, and a digit at the start or after a `-` at the start gets an
+/// escape by number: `1a` is `\31 a`.
+pub fn escape_ident(name: &str) -> String {
+    let mut out = String::new();
+    let mut index: usize = 0;
+    for c in name.chars() {
+        let code = c as u32;
+        let is_digit = c.is_ascii_digit();
+        if c == '\0' {
+            out.push('\u{FFFD}');
+        } else if code < 0x20 || code == 0x7F || (is_digit && (index == 0 || (index == 1 && name.starts_with("-")))) {
+            push_number(&mut out, code);
+        } else {
+            if !is_name(code) || name == "-" {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        index = index.saturating_add(1);
+    }
+    out
+}
+
+/// `text` written as a string, in double quotes. U+0000 becomes U+FFFD, since CSS cannot say it.
+pub fn escape_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        let code = c as u32;
+        if c == '\0' {
+            out.push('\u{FFFD}');
+        } else if code < 0x20 || code == 0x7F {
+            push_number(&mut out, code);
+        } else {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// What a text begins or ends with, as far as it matters for what stands beside it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Edge {
+    kind: Kind,
+    /// The character of a `Delim`, else U+0000.
+    c: char,
+}
+
+fn edge(token: Token<'_>) -> Edge {
+    let kind = token.kind();
+    Edge { kind, c: if kind == Kind::Delim { token.text().chars().next().unwrap_or('\0') } else { '\0' } }
+}
+
+/// Whether `before` and `after` need a comment between them to be read as the two that they are. It is the table of §8 with two pairs more, which
+/// make `<!--` and `-->`.
+fn joins(before: Edge, after: Edge, ends_with_dashes: bool) -> bool {
+    let is_name = matches!(after.kind, Kind::Ident | Kind::Function | Kind::Url | Kind::BadUrl | Kind::Cdc);
+    let is_number = matches!(after.kind, Kind::Number | Kind::Percentage | Kind::Dimension);
+    match before.kind {
+        Kind::Ident => is_name || is_number || after.c == '-' || after.kind == Kind::OpenParen || (after.c == '>' && ends_with_dashes),
+        Kind::AtKeyword | Kind::Hash | Kind::Dimension => is_name || is_number || after.c == '-',
+        Kind::Number => is_name || is_number || after.c == '%',
+        Kind::Delim => match before.c {
+            '#' | '-' => is_name || is_number || after.c == '-',
+            '@' => is_name || after.c == '-',
+            '.' | '+' => is_number,
+            '/' => after.c == '*',
+            '<' => after.c == '!',
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `text` ends in an escape by number, which would take white space after it for its own.
+fn ends_in_number(text: &str) -> bool {
+    let mut digits: u32 = 0;
+    for &byte in text.as_bytes().iter().rev() {
+        if byte == b'\\' {
+            return digits > 0;
+        }
+        if digits == 6 || !is_hex(byte as u32) {
+            return false;
+        }
+        digits = digits.saturating_add(1);
+    }
+    false
+}
+
+/// Puts CSS together from parts, with an empty comment between two that would else be read as one token.
+#[derive(Drop)]
+pub struct Writer {
+    out: String,
+    last: Edge,
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer { out: String::new(), last: Edge { kind: Kind::Whitespace, c: '\0' } }
+    }
+
+    fn add(&mut self, first: Edge, last: Edge, text: &str) {
+        if text.len() == 0 {
+            return;
+        }
+        let begins = match text.as_bytes().get(0) {
+            Some(&byte) => byte as u32,
+            None => 0,
+        };
+        if self.needs_newline() {
+            // A `\` before anything else, and a broken string before anything else, would go on.
+            if !is_newline(begins) {
+                self.out.push('\n');
+            }
+        } else if joins(self.last, first, self.out.as_str().ends_with("--") && self.ends_with_bare_dashes()) {
+            self.out.push_str("/**/");
+        } else if is_space(begins) && self.last_is_name() && ends_in_number(self.out.as_str()) {
+            self.out.push_str("/**/");
+        }
+        self.out.push_str(text);
+        self.last = last;
+    }
+
+    /// Whether only the end of a line may be next.
+    fn needs_newline(&self) -> bool {
+        self.last.kind == Kind::BadString || self.last.c == '\\'
+    }
+
+    fn last_is_name(&self) -> bool {
+        matches!(self.last.kind, Kind::Ident | Kind::AtKeyword | Kind::Hash | Kind::Dimension)
+    }
+
+    /// Whether the last token is the name `--`. One that only ends so, as `a--`, is not in danger, and a comment more does no harm to one that has an
+    /// escape before.
+    fn ends_with_bare_dashes(&self) -> bool {
+        let bytes = self.out.as_str().as_bytes();
+        match bytes.get(..bytes.len().saturating_sub(2)) {
+            Some(before) => match before.last() {
+                Some(&byte) => byte < 0x80 && !is_name(byte as u32),
+                None => true,
+            },
+            None => false,
+        }
+    }
+
+    /// Adds one token as it was written. For a block or a function that is the opening one alone: `push_values(token.whole())` adds all of it.
+    pub fn push(&mut self, token: Token<'_>) {
+        let edge = edge(token);
+        self.add(edge, edge, token.closed_text().as_ref());
+    }
+
+    /// Adds component values as they were written, with their comments, and with what the end of their text left open closed.
+    pub fn push_values(&mut self, values: Values<'_>) {
+        if values.is_empty() {
+            return;
+        }
+        let css = values.css;
+        let mut last = edge(css.token(values.end.saturating_sub(1)));
+        let text = values.closed_text();
+        if text.as_ref().len() > values.text().len() && text.as_ref().ends_with([')', ']', '}']) {
+            last = Edge { kind: Kind::CloseParen, c: '\0' };
+        }
+        self.add(edge(css.token(values.start)), last, text.as_ref());
+    }
+
+    /// Adds CSS that is given as text, such as `;` or `{color: red`. It is read, to know its first and last token, and comments at its ends are left
+    /// out. A string, an address or an escape that it leaves open is closed. Blocks stay open, so that a later text can go on in them.
+    pub fn push_text(&mut self, text: &str) -> Result<(), TooLong> {
+        let css = Css::new(text)?;
+        if css.count() > 0 {
+            let last = css.token(css.count().saturating_sub(1));
+            let mut read = String::from(text.get(css.token(0).start()..last.start()).unwrap_or(""));
+            read.push_str(last.closed_text().as_ref());
+            self.add(edge(css.token(0)), edge(last), read.as_str());
+        }
+        Ok(())
+    }
+
+    /// Adds an identifier, as `escape_ident` writes it. An empty name adds nothing.
+    pub fn push_ident(&mut self, name: &str) {
+        let edge = Edge { kind: Kind::Ident, c: '\0' };
+        self.add(edge, edge, escape_ident(name).as_str());
+    }
+
+    /// Adds a string, as `escape_string` writes it.
+    pub fn push_string(&mut self, text: &str) {
+        let edge = Edge { kind: Kind::String, c: '\0' };
+        self.add(edge, edge, escape_string(text).as_str());
+    }
+
+    /// What was put together.
+    pub fn finish(self) -> String {
+        let mut out = self.out;
+        if self.last.kind == Kind::BadString || self.last.c == '\\' {
+            out.push('\n');
+        }
+        out
+    }
+}

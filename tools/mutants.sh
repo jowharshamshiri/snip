@@ -58,6 +58,7 @@ mutant name-37e names_are_read chars.rt 'c <= 0x37D)
         || (c >= 0x37F && c <= 0x1FFF)' 'c <= 0x1FFF)'
 mutant name-middle-dot names_are_read chars.rt '    c == 0xB7
         || (c >= 0xC0' '    (c >= 0xC0'
+mutant end-letter no_letter_is_the_end_of_the_text chars.rt 'END: u32 = 0x11_0000' 'END: u32 = 0x100'
 mutant escape-zero escapes_are_read chars.rt 'Some(c) if c != '"'"'\0'"'"' => c' 'Some(c) => c'
 mutant escape-six escapes_are_read chars.rt 'if digits < 6 {' 'if digits < 7 {'
 mutant escape-crlf escapes_are_read chars.rt '            if is_space(code) {

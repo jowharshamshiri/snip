@@ -146,6 +146,28 @@ fn names_are_read() {
     ]);
 }
 
+// U+0100 is the first character that is larger than any byte.
+#[test]
+#[partial]
+#[unconfined]
+fn no_letter_is_the_end_of_the_text() {
+    for (written, letter) in [("\u{100}", "\u{100}"), ("\u{101}", "\u{101}"), ("\\100 ", "\u{100}")] {
+        // A `~` stands for the letter.
+        for (text, wanted) in [
+            ("~ a~b @~ #~ --~", "i:~ _ i:a~b _ @~ _ #id:~ _ i:--~"),
+            ("1~ ~(a) a", "n:1:~ _ f:~(i:a) _ i:a"),
+            ("'a~' a", "s:a~ _ i:a"),
+            ("url(a~.png) a", "u:a~.png _ i:a"),
+            ("url(a b~) a", "!url _ i:a"),
+        ] {
+            check_values(&[(text.replace("~", written).as_str(), wanted.replace("~", letter).as_str())]);
+        }
+        let sheet = "/*~*/ @layer ~; .~{--~:1} a{}".replace("~", written);
+        let wanted = "@layer<_ i:~> rule<d:. i:~>{--~=n:1} rule<i:a>{}".replace("~", letter);
+        check("rules of", sheet.as_str(), items(read(sheet.as_str()).rules(), &[]), wanted.as_str());
+    }
+}
+
 #[test]
 #[partial]
 #[unconfined]

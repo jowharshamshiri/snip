@@ -3,8 +3,8 @@
 
 //! What the standard calls the characters, and what an escape stands for.
 
-/// What `Scanner::peek` gives behind the end of the text: no byte is this large.
-pub(crate) const END: u32 = 0x100;
+/// What `Scanner::peek` and `Scanner::character` give behind the end of the text: no byte and no character is this large.
+pub(crate) const END: u32 = 0x11_0000;
 
 pub(crate) fn is_newline(c: u32) -> bool {
     c == 0x0A || c == 0x0C || c == 0x0D

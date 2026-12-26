@@ -209,7 +209,8 @@ impl Css {
     }
 
     /// The tokens from `start` to before `end`, as `Token::index` counts them, for a program that keeps places of its own in a text. Both should be
-    /// where a component value begins or ends: brackets that they part are not told of. Beyond the last token there is nothing.
+    /// where a component value begins or ends: brackets that they part are not told of, and what `Token::block` and `Token::whole` cut out of
+    /// such brackets may end behind `end`. Beyond the last token there is nothing.
     pub fn between(&self, start: usize, end: usize) -> Values<'_> {
         let end = if end < self.records.len() { end } else { self.records.len() };
         let start = if start < end { start } else { end };

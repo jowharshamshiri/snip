@@ -57,7 +57,7 @@ fn rename(sheet: &str, old: &str, new: &str) -> Result<String, TooLong> {
         let Item::Rule(rule) = item else { continue };
         for name in rule.prelude().tokens().filter(|token| token.kind() == Kind::Ident && token.follows('.')) {
             if name.value().as_ref() == old {
-                out.push_str(&sheet[done..name.start()]);
+                out.push_str(sheet.get(done..name.start()).unwrap_or(""));
                 out.push_str(&escape_ident(new));
                 done = name.end();
             }
@@ -66,7 +66,7 @@ fn rename(sheet: &str, old: &str, new: &str) -> Result<String, TooLong> {
             open.push(block.contents());
         }
     }
-    out.push_str(&sheet[done..]);
+    out.push_str(sheet.get(done..).unwrap_or(""));
     Ok(out)
 }
 ```
@@ -343,7 +343,7 @@ These cost what they look at, each time:
   stand side by side. **White space beside white space becomes one token,** which the standard allows, and a line's end is added where a broken string or a lone `\` needs one.
 - That time grows as said above.
 
-`tools/mutants.sh` breaks snip in 131 places, one at a time, and a test fails for each.
+`tools/mutants.sh` breaks snip in 132 places, one at a time, and a test fails for each.
 
 Rattle is experimental research software: a proof is checked by that toolchain, under the assumptions that the toolchain's proof report
 states. A program built with proofs off has only the tests.

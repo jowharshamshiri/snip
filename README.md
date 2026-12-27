@@ -47,6 +47,8 @@ for problem in Css::new(sheet)?.problems() {
 To rename a class, go over the preludes of all rules, at every depth, and leave the rest of the text as it is. A search through all tokens would also find `.old` within a value.
 
 ```rattle
+use snip::{escape_ident, Css, Item, Kind, TooLong};
+
 fn rename(sheet: &str, old: &str, new: &str) -> Result<String, TooLong> {
     let css = Css::new(sheet)?;
     let (mut out, mut done) = (String::new(), 0);

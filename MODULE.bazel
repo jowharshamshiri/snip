@@ -3,9 +3,9 @@
 
 module(name = "can.snip")
 
-bazel_dep(name = "rattle", version = "0.3.58")
+bazel_dep(name = "rattle", version = "0.27.376")
 local_path_override(
     module_name = "rattle",
     path = ".rack/toolchain/rattle",
 )
-# rack-generated sha256:46f726cf11f636911cd63a3e094af1a679b6f82ce6387966ad40ca4ac829a97a
+# rack-generated sha256:64eebf0219d94de67c9b606cbf40a3d64787d98f7a89b384237dac31fae625a3

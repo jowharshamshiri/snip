@@ -4,7 +4,7 @@
 //! A crate that proves of itself that it does nothing but allocate (`specs/Allows.antt`) and that it ends, and calls all of snip. Its proof
 //! fails if snip does not say the same of its own functions.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 use snip::{

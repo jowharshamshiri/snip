@@ -3,7 +3,7 @@
 
 //! Reads the syntax of CSS: text into tokens, rules and declarations, without knowing what any of them means, and back into text.
 
-#![targets("x86_64-linux")]
+#![targets("x86_64-linux", "aarch64-macos")]
 #![total]
 
 mod chars;

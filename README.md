@@ -322,7 +322,7 @@ These cost what they look at, each time:
 
 ## What is proved
 
-`rack build` checks these claims, with Rattle toolchain 0.3.58.
+`rack build` checks these claims, with Rattle toolchain 0.27.376.
 
 - **Total:** every function, the `Display` of errors among them, ends, does not panic and stays in bounds, whatever it is given, and does nothing beside its result but allocate. Allocation can still fail when memory runs out.
 - **Walks end:** each item leaves less to read, and `not_valid` never leaves more.
